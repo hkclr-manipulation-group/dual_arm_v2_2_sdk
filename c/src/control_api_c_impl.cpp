@@ -195,6 +195,33 @@ extern "C" dual_arm_ret_code_t dual_arm_move_line(
     }
 }
 
+extern "C" dual_arm_ret_code_t dual_arm_move_pose(
+    dual_arm_control_api_t* api, dual_arm_group_t group,
+    const float* target_tool_pose, size_t pose_count, uint16_t speed_ratio,
+    float acc_time) {
+    if (api == nullptr || api->cpp == nullptr) {
+        set_last_error("Invalid API handle");
+        return DUAL_ARM_RET_CONTROLLER_ERROR;
+    }
+    if (target_tool_pose == nullptr) {
+        set_last_error("target_tool_pose is NULL");
+        return DUAL_ARM_RET_CONTROLLER_ERROR;
+    }
+    if (pose_count != 7 && pose_count != 14) {
+        set_last_error("pose_count must be 7 or 14");
+        return DUAL_ARM_RET_CONTROLLER_ERROR;
+    }
+    try {
+        const std::vector<float> values(target_tool_pose,
+                                        target_tool_pose + pose_count);
+        return to_c_ret(api->cpp->move_pose(to_cpp_group(group), values,
+                                            speed_ratio, acc_time));
+    } catch (const std::exception& ex) {
+        set_last_error(ex);
+        return DUAL_ARM_RET_CONTROLLER_ERROR;
+    }
+}
+
 extern "C" dual_arm_ret_code_t dual_arm_get_tool_pose(
     dual_arm_control_api_t* api, dual_arm_group_t group, float* out_pose,
     size_t out_capacity, size_t* out_count) {

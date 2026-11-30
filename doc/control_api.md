@@ -179,7 +179,7 @@ std::tuple<RetCode, std::vector<float>> get_tool_pose(Group group) const;
 | 参数 | 说明 |
 |------|------|
 | `group` | `LEFT_ARM` / `RIGHT_ARM` / `ALL`（`HEAD` 不支持） |
-| `target_tool_pose` | 每臂 7 个数：`x,y,z`（m）+ `qw,qx,qy,qz`；单臂 7 个，`ALL` 为左 7 + 右 14 |
+| `target_tool_pose` | 每臂 7 个数：`x,y,z`（m）+ `qw,qx,qy,qz`；单臂 7 个，`ALL` 为左 7 + 右 7，共 14 个 |
 | `speed_ratio` | 0..100，映射到 `interpolation_speed_ratio` |
 | `acc_time` | 加速时间（s）；0 表示用 `config.yaml` 默认值 |
 
@@ -201,6 +201,8 @@ C：
 ### 末端位姿目标：`move_pose`（`kTask`）
 
 `move_pose(group, target_tool_pose, speed_ratio=50, acc_time=0.0)` 提供 C++ 和 Python 接口，参数格式与 `move_line` 相同。RT 先计算目标 TCP 位姿的终点逆解，再做关节空间插值，因此 TCP 的运动路径可能是曲线。速度比例作用于关节速度上限。接口阻塞等待实际 TCP 到位，终点逆解失败时返回 `TARGET_OUT_OF_RANGE`。
+
+C 接口为 `dual_arm_move_pose(api, group, pose, pose_count, speed_ratio, acc_time)`。单臂的 `pose_count` 为 7，`DUAL_ARM_GROUP_ALL` 为 14，按左臂、右臂顺序排列。终点逆解失败时返回 `DUAL_ARM_RET_TARGET_OUT_OF_RANGE`。
 
 ---
 

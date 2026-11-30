@@ -77,6 +77,15 @@ dual_arm_ret_code_t dual_arm_move_line(dual_arm_control_api_t* api,
                                        size_t pose_count,
                                        uint16_t speed_ratio, float acc_time);
 
+/** Blocking absolute TCP move using endpoint IK and joint-space interpolation.
+ * Pose layout is the same as MoveL: LEFT/RIGHT -> 7 floats; ALL -> left 7, right 7.
+ */
+dual_arm_ret_code_t dual_arm_move_pose(dual_arm_control_api_t* api,
+                                       dual_arm_group_t group,
+                                       const float* target_tool_pose,
+                                       size_t pose_count,
+                                       uint16_t speed_ratio, float acc_time);
+
 dual_arm_ret_code_t dual_arm_get_tool_pose(dual_arm_control_api_t* api,
                                            dual_arm_group_t group,
                                            float* out_pose, size_t out_capacity,
