@@ -67,6 +67,11 @@ public:
     RetCode move_line(Group group, const std::vector<float>& target_tool_pose,
                       uint16_t speed_ratio = 50, float acc_time = 0.0f);
 
+    // Absolute TCP pose in the same format as move_line(). Solve endpoint IK,
+    // then interpolate in joint space (kTask). Blocks until the TCP arrives.
+    RetCode move_pose(Group group, const std::vector<float>& target_tool_pose,
+                      uint16_t speed_ratio = 50, float acc_time = 0.0f);
+
     // Read current tool pose feedback (7 floats per arm: x,y,z,qw,qx,qy,qz).
     std::tuple<RetCode, std::vector<float>> get_tool_pose(Group group) const;
 

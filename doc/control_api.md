@@ -198,6 +198,10 @@ C：
 
 示例：`examples/cpp/test_move_line.cpp`、`examples/c/test_move_line.c`。
 
+### 末端位姿目标：`move_pose`（`kTask`）
+
+`move_pose(group, target_tool_pose, speed_ratio=50, acc_time=0.0)` 提供 C++ 和 Python 接口，参数格式与 `move_line` 相同。RT 先计算目标 TCP 位姿的终点逆解，再做关节空间插值，因此 TCP 的运动路径可能是曲线。速度比例作用于关节速度上限。接口阻塞等待实际 TCP 到位，终点逆解失败时返回 `TARGET_OUT_OF_RANGE`。
+
 ---
 
 ## 5.2 独立双臂 MoveL：缓存 + 合包（低跟随）

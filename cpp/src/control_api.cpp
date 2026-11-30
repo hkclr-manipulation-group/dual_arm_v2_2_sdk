@@ -159,6 +159,23 @@ void fill_task_line_delta(float* task_cmd_deg,
     task_cmd_deg[5] = static_cast<float>(rpy_inc.yaw * kRadToDeg);
 }
 
+bool valid_tool_pose(const float* pose) {
+    return std::all_of(pose, pose + kToolPoseSize,
+                       [](float value) { return std::isfinite(value); }) &&
+           std::hypot(std::hypot(pose[3], pose[4]), std::hypot(pose[5], pose[6])) > 1.0e-6;
+}
+
+std::array<double, 3> rotate_tool_offset(const float* quat, const float* offset) {
+    const double w = quat[0], x = quat[1], y = quat[2], z = quat[3];
+    const double norm_squared = w*w + x*x + y*y + z*z;
+    const double tx = 2.0 * (y * offset[2] - z * offset[1]);
+    const double ty = 2.0 * (z * offset[0] - x * offset[2]);
+    const double tz = 2.0 * (x * offset[1] - y * offset[0]);
+    return {offset[0] + (w*tx + y*tz - z*ty) / norm_squared,
+            offset[1] + (w*ty + z*tx - x*tz) / norm_squared,
+            offset[2] + (w*tz + x*ty - y*tx) / norm_squared};
+}
+
 float clamp_speed_ratio(uint16_t speed_ratio) {
     return std::clamp(static_cast<float>(speed_ratio) / 100.0F, 0.0F, 1.0F);
 }
@@ -599,9 +616,11 @@ struct ControlApi::Impl {
         return state_snapshot().received_sequence_id == command.sequence_id - 1;
     }
 
-    RetCode send_task_with_ack(bool report_line_failure = false) {
-        const bool reset_task_base = command.motion_type == MotionControl::kTaskLine &&
-            (last_motion_type_ != MotionControl::kTaskLine || command.reset_control_mem);
+    RetCode send_task_with_ack(bool report_plan_failure = false) {
+        const auto motion = static_cast<MotionControl>(command.motion_type);
+        const bool task_line = motion == MotionControl::kTaskLine;
+        const bool reset_task_base = (task_line || motion == MotionControl::kTask) &&
+            (last_motion_type_ != motion || command.reset_control_mem);
         if (command.actuator_mode != last_actuator_mode_ ||
             static_cast<MotionControl>(command.motion_type) !=
                 last_motion_type_ ||
@@ -633,18 +652,23 @@ struct ControlApi::Impl {
                                 const bool enabled = std::any_of(snapshot.enabled_joint[arm],
                                     snapshot.enabled_joint[arm] + command.JointSize[arm],
                                     [](bool joint_enabled) { return joint_enabled; });
-                                if (!report_line_failure && !enabled) continue;
+                                if (!report_plan_failure && !enabled) continue;
                                 const auto& base = snapshot.move_l_base_pose[arm];
                                 if (!snapshot.move_l_base_valid[arm] ||
                                     snapshot.move_l_base_sequence[arm] != snapshot.received_sequence_id ||
-                                    !std::all_of(base, base + kToolPoseSize,
-                                                 [](float value) { return std::isfinite(value); }) ||
-                                    std::hypot(std::hypot(base[3], base[4]),
-                                               std::hypot(base[5], base[6])) <= 1.0e-6f) {
+                                    !valid_tool_pose(base)) {
                                     return RetCode::CONTROLLER_ERROR;
                                 }
                                 fill_task_line_delta(command.TaskCmdDeg[arm], base,
                                                      movel_target_tool_pose_[arm]);
+                                if (!task_line) {
+                                    // Native kTask expects a flange displacement.
+                                    const auto base_offset = rotate_tool_offset(base + 3, snapshot.tool_offset[arm]);
+                                    const auto target_offset = rotate_tool_offset(
+                                        movel_target_tool_pose_[arm] + 3, snapshot.tool_offset[arm]);
+                                    for (int axis = 0; axis < 3; ++axis)
+                                        command.TaskCmdDeg[arm][axis] += base_offset[axis] - target_offset[axis];
+                                }
                             }
                         }
                         command.need_setting_update = false;
@@ -655,8 +679,12 @@ struct ControlApi::Impl {
                 } else if (snapshot.setting_update_finished &&
                            snapshot.received_sequence_id ==
                                command.sequence_id - 1) {
-                    if (report_line_failure)
-                        plan_code = plan_result_code(snapshot.plan_result, true);
+                    if (report_plan_failure) {
+                        plan_code = motion == MotionControl::kTask &&
+                                            snapshot.plan_result == PlanResult::kPoseNotReachable
+                            ? RetCode::TARGET_OUT_OF_RANGE
+                            : plan_result_code(snapshot.plan_result, task_line);
+                    }
                     need_send = false;
                     break;
                 }
@@ -884,8 +912,8 @@ struct ControlApi::Impl {
                 command.TaskCmdDeg[arm][axis] = 0.0F;
     }
 
-    void apply_task_line_profile(uint16_t speed_ratio, float acc_time) {
-        command.motion_type = MotionControl::kTaskLine;
+    void apply_task_profile(MotionControl motion, uint16_t speed_ratio, float acc_time) {
+        command.motion_type = motion;
         command.task_orien_type = OrientControl::kEnd;
         command.arm_target_mode = PanelTargetMode::kSinglePoint;
         command.target_type = ControlType::kPosition;
@@ -1030,7 +1058,7 @@ struct ControlApi::Impl {
             return RetCode::SUCCESS;
         }
 
-        apply_task_line_profile(speed_ratio, acc_time);
+        apply_task_profile(MotionControl::kTaskLine, speed_ratio, acc_time);
         if (!tool_stream_profile_initialized) {
             command.reset_control_mem = true;
             tool_stream_profile_initialized = true;
@@ -1065,7 +1093,7 @@ struct ControlApi::Impl {
         }
     }
 
-    RetCode send_task_line_command(const std::vector<int>& arm_indices,
+    RetCode send_task_command(MotionControl motion, const std::vector<int>& arm_indices,
                                    const std::vector<float>& target_tool_pose,
                                    uint16_t speed_ratio,
                                    float acc_time,
@@ -1077,8 +1105,8 @@ struct ControlApi::Impl {
         }
 
         const PlannerState snapshot = state_snapshot();
-        apply_task_line_profile(speed_ratio, acc_time);
-        command.reset_control_mem = true;
+        apply_task_profile(motion, speed_ratio, acc_time);
+        if (motion == MotionControl::kTask) command.reset_interpolation = true;
         fill_task_line_deltas_for_arms(snapshot, arm_indices, target_tool_pose);
         hold_joints_at_feedback();
 
@@ -1087,6 +1115,33 @@ struct ControlApi::Impl {
         sent_motion = true;
         tool_stream_profile_initialized = false;
         return send_task_with_ack(true);
+    }
+
+    RetCode move_tool(MotionControl motion, Group group,
+                      const std::vector<float>& target_tool_pose,
+                      uint16_t speed_ratio, float acc_time) {
+        if (streaming_active.load() || tool_streaming_active.load())
+            return RetCode::CONTROLLER_ERROR;
+        std::lock_guard<std::mutex> lock(command_mutex);
+        const auto arm_indices = tool_arm_indices(group);
+        if (arm_indices.empty() || target_tool_pose.size() != expected_tool_pose_count(group))
+            return RetCode::CONTROLLER_ERROR;
+        if (motion == MotionControl::kTask) {
+            for (size_t i = 0; i < target_tool_pose.size(); i += kToolPoseSize) {
+                if (!valid_tool_pose(target_tool_pose.data() + i)) {
+                    std::cerr << "[ControlApi] MovePose target must contain finite values and a "
+                                 "nonzero quaternion [qw, qx, qy, qz].\n";
+                    return RetCode::CONTROLLER_ERROR;
+                }
+            }
+        }
+        bool sent_motion = false;
+        const RetCode sent = send_task_command(motion, arm_indices, target_tool_pose,
+                                               speed_ratio, acc_time, sent_motion);
+        if (sent != RetCode::SUCCESS) return sent;
+        return wait_until_reached(arm_indices, [&] {
+            return tool_pose_reached(arm_indices, target_tool_pose);
+        }, motion == MotionControl::kTaskLine && sent_motion);
     }
 
     void switch_target_type(ControlType target_type, ControlType actuator_mode) {
@@ -1165,20 +1220,13 @@ std::tuple<RetCode, std::vector<State>> ControlApi::get_group_state(Group group)
 RetCode ControlApi::move_line(Group group,
                               const std::vector<float>& target_tool_pose,
                               uint16_t speed_ratio, float acc_time) {
-    if (impl_->streaming_active.load() || impl_->tool_streaming_active.load())
-        return RetCode::CONTROLLER_ERROR;
-    std::lock_guard<std::mutex> lock(impl_->command_mutex);
-    const auto arm_indices = impl_->tool_arm_indices(group);
-    if (arm_indices.empty()) return RetCode::CONTROLLER_ERROR;
-    if (target_tool_pose.size() != impl_->expected_tool_pose_count(group))
-        return RetCode::CONTROLLER_ERROR;
-    bool sent_motion = false;
-    const RetCode sent = impl_->send_task_line_command(
-        arm_indices, target_tool_pose, speed_ratio, acc_time, sent_motion);
-    if (sent != RetCode::SUCCESS) return sent;
-    return impl_->wait_until_reached(arm_indices, [&] {
-        return impl_->tool_pose_reached(arm_indices, target_tool_pose);
-    }, sent_motion);
+    return impl_->move_tool(MotionControl::kTaskLine, group, target_tool_pose, speed_ratio, acc_time);
+}
+
+RetCode ControlApi::move_pose(Group group,
+                              const std::vector<float>& target_tool_pose,
+                              uint16_t speed_ratio, float acc_time) {
+    return impl_->move_tool(MotionControl::kTask, group, target_tool_pose, speed_ratio, acc_time);
 }
 
 std::tuple<RetCode, std::vector<float>>

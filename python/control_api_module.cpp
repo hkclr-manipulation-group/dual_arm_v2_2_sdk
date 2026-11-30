@@ -82,6 +82,11 @@ PYBIND11_MODULE(dual_arm_v2_2_sdk, m) {
              "pose. After the controller ack, waits until each commanded tool is "
              "within 0.5 mm and 0.1 deg for 3 samples, or TIMEOUT at 20 s. "
              "Rejected while joint or tool-line auto-flush streaming is active.")
+        .def("move_pose", &ControlApi::move_pose, py::arg("group"),
+             py::arg("target_tool_pose"), py::arg("speed_ratio") = 50,
+             py::arg("acc_time") = 0.0f, py::call_guard<py::gil_scoped_release>(),
+             "Blocking move to an absolute TCP pose using endpoint IK and "
+             "joint-space interpolation (kTask). Uses the same pose format as move_line().")
 
         // --- D. Joint streaming: cache + manual flush + fixed-rate sender ---
         .def("set_joint_target", &ControlApi::set_joint_target, py::arg("group"),
