@@ -34,7 +34,7 @@ arm:
         velocity: [100, 100, 100, 150, 150, 150, 150]
         torque:   [12.0, 12.0, 12.0, 12.0, 12.0, 12.0, 12.0]
       task_motion_limit:
-        linear_velocity:  [0.2, 0.2, 0.2]               # in m/s, x, y, z
+        linear_velocity:  [1.0, 1.0, 1.0]               # in m/s, x, y, z
         angular_velocity: [100, 100, 100]                  # in deg/s 
       # 六面墙与单面墙二选一：切换时注释当前整段，再取消另一段的注释。
       # 边界使用世界坐标 [X, Y, Z]，单位为米；修改后重启 rt_control。
@@ -47,7 +47,7 @@ arm:
         axis: 0
         sign: -1
         offset: 0.50
-        margin: 0.05
+        margin: 0.025
       # 两种墙模式共用工具包络，切换时保留此段。
       tool_cylinders:
         gripper:
@@ -153,7 +153,7 @@ arm:
         velocity: [100, 100, 100, 150, 150, 150, 150]
         torque:   [12.0, 12.0, 12.0, 12.0, 12.0, 12.0, 12.0]
       task_motion_limit:
-        linear_velocity:  [0.2, 0.2, 0.2]
+        linear_velocity:  [1.0, 1.0, 1.0]
         angular_velocity: [100, 100, 100]
       # 六面墙与单面墙二选一：切换时注释当前整段，再取消另一段的注释。
       # 边界使用世界坐标 [X, Y, Z]，单位为米；修改后重启 rt_control。
@@ -166,7 +166,7 @@ arm:
         axis: 0
         sign: 1
         offset: 0.50
-        margin: 0.05
+        margin: 0.025
       # 两种墙模式共用工具包络，切换时保留此段。
       tool_cylinders:
         gripper:

@@ -199,6 +199,7 @@ struct ControlApi::Impl {
     std::atomic<uint64_t> state_generation{0};
     mutable std::mutex state_mutex;
     std::mutex command_mutex;
+    ControlType position_move_actuator_mode = ControlType::kPosition;
     std::vector<int> joint_sizes;
     std::vector<std::string> gripper_names;
     std::vector<std::vector<float>> max_acceleration;
@@ -270,6 +271,8 @@ struct ControlApi::Impl {
 
     void initialize_command() {
         const auto arms = config["robot"]["arm"];
+        if (config["panel"]["general"]["actuator_mode"].as<std::string>("Position") == "Velocity")
+            position_move_actuator_mode = ControlType::kVelocity;
         command.connection_state = ConnectionState::kRemote;
         // The planner starts with received_sequence_id == 0. Starting at 1
         // prevents an unsolicited startup state from being mistaken for the
@@ -1106,6 +1109,7 @@ struct ControlApi::Impl {
 
         const PlannerState snapshot = state_snapshot();
         apply_task_profile(motion, speed_ratio, acc_time);
+        command.actuator_mode = position_move_actuator_mode;
         if (motion == MotionControl::kTask) command.reset_interpolation = true;
         fill_task_line_deltas_for_arms(snapshot, arm_indices, target_tool_pose);
         hold_joints_at_feedback();
@@ -1264,6 +1268,7 @@ RetCode ControlApi::move_joint(Group group, const std::vector<float>& joints,
     if (limit != RetCode::SUCCESS) return limit;
 
     impl_->apply_joint_motion_profile(follow, trajectory_mode, radio, speed_ratio);
+    impl_->command.actuator_mode = impl_->position_move_actuator_mode;
     impl_->hold_unselected_groups(indices);
     size_t source = 0;
     for (int arm : indices)
