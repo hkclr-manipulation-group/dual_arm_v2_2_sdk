@@ -146,6 +146,12 @@ dual_arm_ret_code_t dual_arm_get_joint(dual_arm_control_api_t* api,
                                        float* out_joints, size_t out_capacity,
                                        size_t* out_count);
 
+/** Wait for a new controller feedback frame before returning joint angles in radians. */
+dual_arm_ret_code_t dual_arm_get_fresh_joint(dual_arm_control_api_t* api,
+                                             dual_arm_group_t group,
+                                             float* out_joints, size_t out_capacity,
+                                             size_t* out_count);
+
 dual_arm_ret_code_t dual_arm_get_joint_velocity(dual_arm_control_api_t* api,
                                                 dual_arm_group_t group,
                                                 float* out_velocities,

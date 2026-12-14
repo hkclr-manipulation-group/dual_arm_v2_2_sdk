@@ -24,10 +24,6 @@
 namespace dual_arm_v2_2_sdk {
 namespace {
 
-// PlannerState on the wire is about 7 KB. A 4096-byte receive buffer cuts off
-// system_state and the diagnostic flags; the failed sscanf then leaves stack
-// garbage that motion_fault() treats as a controller fault.
-constexpr int kBufferSize = 16384;
 constexpr int kAckTimeoutMs = 200;
 constexpr int kTaskAckTimeoutMs = 10000;
 constexpr int kTaskResendTimeoutMs = 1000;
@@ -40,11 +36,18 @@ constexpr float kTaskOriEpsDeg = kTaskOriEpsRad * kRadToDeg;
 // Feedback "arrived" window. Packet ACK is not arrival: quintic keeps running
 // after the planner echoes the sequence.
 constexpr float kJointReachTolRad = 0.5F * kDegToRad;
+constexpr float kSlicerDoneTolRad = 1.0e-6F;
 constexpr float kToolPosReachTolM = 0.0005F;
 constexpr float kToolRotReachTolRad = 0.01F * kDegToRad;
 constexpr int kReachStableCycles = 3;
 constexpr int kReachPollMs = 20;
 constexpr int kMotionReachTimeoutMs = 30000;
+using FeedbackClock = std::chrono::steady_clock;
+struct SdkFeedback : PlannerState {
+    uint64_t session = 0;
+    FeedbackClock::time_point received_at{};
+};
+
 constexpr uint32_t kMotionFaultMask =
     DiagnosticFlags::kFaultPosHardLimitReached |
     DiagnosticFlags::kFaultVelHardLimitReached |
@@ -68,6 +71,11 @@ float filter_cutoff_frequency(uint16_t radio) {
 }
 
 constexpr int kToolPoseSize = 7;
+
+struct ToolArrivalWindow {
+    float position_m;
+    float orientation_rad;
+};
 
 struct EulerRpy {
     double roll;
@@ -165,6 +173,19 @@ bool valid_tool_pose(const float* pose) {
            std::hypot(std::hypot(pose[3], pose[4]), std::hypot(pose[5], pose[6])) > 1.0e-6;
 }
 
+bool valid_tool_feedback(const float* pose) {
+    const double norm = std::hypot(std::hypot(pose[3], pose[4]), std::hypot(pose[5], pose[6]));
+    return std::all_of(pose, pose + kToolPoseSize, [](float v) { return std::isfinite(v); }) &&
+           std::abs(norm - 1.0) <= 0.001;
+}
+
+bool valid_proximity(Group group, const TcpProximity& p) {
+    return (group == Group::LEFT_ARM || group == Group::RIGHT_ARM) &&
+           p.pose.size() == kToolPoseSize && valid_tool_feedback(p.pose.data()) &&
+           std::isfinite(p.distance_m) && p.distance_m > 0 &&
+           std::isfinite(p.angle_rad) && p.angle_rad > 0 && p.on_near;
+}
+
 std::array<double, 3> rotate_tool_offset(const float* quat, const float* offset) {
     const double w = quat[0], x = quat[1], y = quat[2], z = quat[3];
     const double norm_squared = w*w + x*x + y*y + z*z;
@@ -191,13 +212,14 @@ const char* tool_arm_label(int arm) {
 struct ControlApi::Impl {
     YAML::Node config;
     PanelCommand command{};
-    PlannerState state{};
+    SdkFeedback state{};
     std::unique_ptr<CuarmUdp<PlannerState, PanelCommand>> udp;
     std::thread receive_thread;
     std::atomic<bool> shutdown{false};
     std::atomic<bool> received_state{false};
     std::atomic<uint64_t> state_generation{0};
     mutable std::mutex state_mutex;
+    std::condition_variable feedback_changed;
     std::mutex command_mutex;
     ControlType position_move_actuator_mode = ControlType::kPosition;
     std::vector<int> joint_sizes;
@@ -243,8 +265,8 @@ struct ControlApi::Impl {
         udp = std::make_unique<CuarmUdp<PlannerState, PanelCommand>>(
             panel["ip"].as<std::string>(), panel["port"].as<int>(),
             rt["ip"].as<std::string>(), rt["port"].as<int>(),
-            &CuarmMessageHandler::unpack_planner_state,
-            &CuarmMessageHandler::pack_panel_command, kBufferSize);
+            &CuarmMessageHandler::unpack_planner_state, &CuarmMessageHandler::pack_panel_command,
+            CUARM_UDP_PACKET_CAPACITY);
 
         receive_thread = std::thread(&Impl::receive_loop, this);
     }
@@ -330,15 +352,38 @@ struct ControlApi::Impl {
     }
 
     void receive_loop() {
+        auto next_report = FeedbackClock::now();
+        uint64_t previous_errors = 0;
         while (!shutdown.load()) {
-            PlannerState incoming{};
-            if (udp->receive(&incoming, 10000)) {
+            SdkFeedback incoming{};
+            if (udp->receive(&incoming, 10000) && incoming.ArmSize) {
                 {
                     std::lock_guard<std::mutex> lock(state_mutex);
+                    incoming.session = state.session;
+                    if (state.received_at != FeedbackClock::time_point{} &&
+                        (incoming.send_timestamp < state.send_timestamp ||
+                         incoming.received_sequence_id < state.received_sequence_id))
+                        ++incoming.session;
+                    incoming.received_at = incoming.send_timestamp == state.send_timestamp ?
+                        state.received_at : FeedbackClock::now();
                     state = incoming;
+                    state_generation.fetch_add(1);
                 }
                 received_state.store(true);
-                state_generation.fetch_add(1);
+                feedback_changed.notify_all();
+            }
+            const auto now = FeedbackClock::now();
+            if (now >= next_report) {
+                const auto stats = udp->statistics();
+                const auto errors = stats.invalid + stats.truncated + stats.receive_errors;
+                if (errors != previous_errors) {
+                    std::cerr << "[UDP receive] valid=" << stats.received
+                              << " invalid=" << stats.invalid << " truncated=" << stats.truncated
+                              << " socket_errors=" << stats.receive_errors
+                              << " last_error=" << stats.last_receive_error << '\n';
+                    previous_errors = errors;
+                }
+                next_report = now + std::chrono::seconds(1);
             }
         }
     }
@@ -395,8 +440,9 @@ struct ControlApi::Impl {
         return -1;
     }
 
-    PlannerState state_snapshot() const {
+    SdkFeedback state_snapshot(uint64_t* generation = nullptr) const {
         std::lock_guard<std::mutex> lock(state_mutex);
+        if (generation) *generation = state_generation.load();
         return state;
     }
 
@@ -407,22 +453,29 @@ struct ControlApi::Impl {
             command.sequence_id = received_sequence + 1;
     }
 
-    bool send_once() {
+    bool send_once(PanelCommand& packet) {
         try {
             {
                 // The planner applies this field on every new command.
                 std::lock_guard<std::mutex> lock(state_mutex);
-                for (int arm = 0; arm < std::min(command.ArmSize, state.ArmSize); ++arm)
-                    std::copy_n(state.tool_offset[arm], 3, command.tool_offset[arm]);
+                for (int arm = 0; arm < std::min(packet.ArmSize, state.ArmSize); ++arm)
+                    std::copy_n(state.tool_offset[arm], 3, packet.tool_offset[arm]);
             }
-            command.send_timestamp = get_time_now();
-            udp->send(&command);
+            packet.send_timestamp = get_time_now();
+            udp->send_text(&packet);
             ++command.sequence_id;
             return true;
+        } catch (const std::exception& error) {
+            const auto failures = udp->statistics().send_errors;
+            if (failures && (failures & (failures - 1)) == 0)
+                std::cerr << "[UDP send] failures=" << failures << ": " << error.what() << '\n';
+            return false;
         } catch (...) {
             return false;
         }
     }
+
+    bool send_once() { return send_once(command); }
 
     bool wait_for_ack(uint32_t sequence, uint64_t generation_before_send,
                       int timeout_ms = kAckTimeoutMs,
@@ -488,10 +541,7 @@ struct ControlApi::Impl {
         return joint_soft_limit_check(arms, joints);
     }
 
-    RetCode motion_fault(const std::vector<int>& arm_indices, bool task_line) const {
-        const PlannerState snapshot = state_snapshot();
-        const RetCode plan_code = plan_result_code(snapshot.plan_result, task_line);
-        if (plan_code != RetCode::SUCCESS) return plan_code;
+    RetCode hardware_fault(const PlannerState& snapshot, const std::vector<int>& arm_indices) const {
         if (snapshot.system_state == SystemState::kError ||
             (snapshot.system_diagnostic_flags & kMotionFaultMask) != 0)
             return RetCode::CONTROLLER_ERROR;
@@ -506,15 +556,21 @@ struct ControlApi::Impl {
         return RetCode::SUCCESS;
     }
 
-    bool joints_reached(const std::vector<int>& arm_indices,
-                        const std::vector<float>& joints) const {
-        const PlannerState snapshot = state_snapshot();
+    RetCode motion_fault(const PlannerState& snapshot, const std::vector<int>& arm_indices,
+                         bool task_line) const {
+        const RetCode plan = plan_result_code(snapshot.plan_result, task_line);
+        return plan == RetCode::SUCCESS ? hardware_fault(snapshot, arm_indices) : plan;
+    }
+
+    bool joints_reached(const PlannerState& snapshot, const std::vector<int>& arm_indices,
+                        const std::vector<float>& joints, float tolerance_rad) const {
         size_t source = 0;
         for (int arm : arm_indices) {
             for (int joint = 0; joint < joint_sizes[arm]; ++joint) {
                 if (source >= joints.size()) return false;
-                if (std::abs(snapshot.JointPos[arm][joint] - joints[source]) >
-                    kJointReachTolRad)
+                if (!std::isfinite(snapshot.JointPos[arm][joint]) ||
+                    std::abs(snapshot.JointPos[arm][joint] - joints[source]) >
+                    tolerance_rad)
                     return false;
                 ++source;
             }
@@ -522,21 +578,43 @@ struct ControlApi::Impl {
         return source == joints.size();
     }
 
-    bool tool_pose_reached(const std::vector<int>& arm_indices,
-                           const std::vector<float>& target_tool_pose) const {
-        const PlannerState snapshot = state_snapshot();
+    bool interpolation_complete(const PlannerState& snapshot,
+                                const std::vector<int>& arm_indices,
+                                const std::vector<float>& joints) const {
+        size_t source = 0;
+        for (int arm : arm_indices) {
+            if (arm < 0 || arm >= snapshot.ArmSize ||
+                arm >= static_cast<int>(joint_sizes.size()) ||
+                snapshot.JointSize[arm] != joint_sizes[arm])
+                return false;
+            for (int joint = 0; joint < joint_sizes[arm]; ++joint) {
+                if (source >= joints.size()) return false;
+                const float error = snapshot.interpolated_target[arm][joint] - joints[source++];
+                if (!std::isfinite(error) || std::abs(error) > kSlicerDoneTolRad)
+                    return false;
+            }
+        }
+        return source == joints.size();
+    }
+
+    bool tool_pose_reached(const PlannerState& snapshot, const std::vector<int>& arm_indices,
+                           const std::vector<float>& target_tool_pose,
+                           const ToolArrivalWindow* window) const {
+        const float position_tolerance = window ? window->position_m : kToolPosReachTolM;
+        const float orientation_tolerance = window ? window->orientation_rad : kToolRotReachTolRad;
         size_t source = 0;
         for (int arm : arm_indices) {
             if (source + static_cast<size_t>(kToolPoseSize) > target_tool_pose.size())
                 return false;
             const float* current = snapshot.ToolPose[arm];
+            if (window && !valid_tool_feedback(current)) return false;
             const float* target = target_tool_pose.data() + source;
             const float dx = current[0] - target[0];
             const float dy = current[1] - target[1];
             const float dz = current[2] - target[2];
-            if (std::sqrt(dx * dx + dy * dy + dz * dz) > kToolPosReachTolM)
+            if (std::sqrt(dx * dx + dy * dy + dz * dz) > position_tolerance)
                 return false;
-            if (tool_rotation_error_rad(&current[3], &target[3]) > kToolRotReachTolRad)
+            if (tool_rotation_error_rad(&current[3], &target[3]) > orientation_tolerance)
                 return false;
             source += static_cast<size_t>(kToolPoseSize);
         }
@@ -546,25 +624,61 @@ struct ControlApi::Impl {
     template <typename Reached>
     RetCode wait_until_reached(const std::vector<int>& arm_indices,
                                Reached reached,
-                               bool task_line = false) const {
-        const auto deadline =
-            std::chrono::steady_clock::now() +
-            std::chrono::milliseconds(kMotionReachTimeoutMs);
+                               bool task_line = false, bool require_fresh_feedback = false,
+                               const TcpProximity* proximity = nullptr, bool sent_motion = true,
+                               bool joint_motion = false) const {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(kMotionReachTimeoutMs);
         int stable = 0;
+        auto last_generation = state_generation.load();
+        const auto initial = state_snapshot();
+        const bool track_command = proximity || joint_motion;
+        if (track_command && sent_motion &&
+            (initial.received_sequence_id != command.sequence_id - 1 ||
+             initial.received_panel_command_timestamp != command.send_timestamp))
+            return RetCode::TIMEOUT;
+        auto last_stamp = initial.send_timestamp;
+        bool notified = false;
         while (std::chrono::steady_clock::now() < deadline) {
-            const RetCode fault = motion_fault(arm_indices, task_line);
+            uint64_t generation;
+            const auto snapshot = state_snapshot(&generation);
+            const RetCode fault = motion_fault(snapshot, arm_indices, task_line);
             if (fault != RetCode::SUCCESS) return fault;
-            if (reached()) {
-                if (++stable >= kReachStableCycles) return RetCode::SUCCESS;
-            } else {
-                stable = 0;
+            if (track_command) {
+                if (snapshot.send_timestamp <= 0 || snapshot.session != initial.session ||
+                    snapshot.received_sequence_id != initial.received_sequence_id ||
+                    snapshot.received_panel_command_timestamp != initial.received_panel_command_timestamp ||
+                    FeedbackClock::now() - snapshot.received_at >= std::chrono::milliseconds(kAckTimeoutMs))
+                    return RetCode::TIMEOUT;
+                if (snapshot.send_timestamp <= last_stamp) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(kReachPollMs));
+                    continue;
+                }
+                last_stamp = snapshot.send_timestamp;
+            }
+            if (proximity) {
+                const auto arm = arm_indices.front();
+                const auto* joints = snapshot.JointPos[arm];
+                if (arm >= snapshot.ArmSize || snapshot.JointSize[arm] != 7 ||
+                    !std::all_of(joints, joints + 7, [](float q){ return std::isfinite(q); }) ||
+                    !valid_tool_feedback(snapshot.ToolPose[arm]))
+                    return RetCode::RECEIVE_FAILED;
+                const ToolArrivalWindow near{proximity->distance_m, proximity->angle_rad};
+                if (!notified && tool_pose_reached(snapshot, arm_indices, proximity->pose, &near)) {
+                    notified = true;
+                    proximity->on_near(std::vector<float>(joints, joints + 7));
+                }
+            }
+            if (!require_fresh_feedback || generation != last_generation) {
+                last_generation = generation;
+                stable = reached(snapshot) ? stable + 1 : 0;
+                if (stable >= kReachStableCycles) return RetCode::SUCCESS;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(kReachPollMs));
         }
         return RetCode::TIMEOUT;
     }
 
-    RetCode send_with_ack(int timeout_ms = kAckTimeoutMs) {
+    RetCode send_with_ack(int timeout_ms = kAckTimeoutMs, const char* phase = nullptr) {
         // rt_control can outlive this SDK object/process. Continue after the
         // sequence number it already accepted, rather than restarting at 1
         // and having every packet rejected as stale.
@@ -572,9 +686,10 @@ struct ControlApi::Impl {
         const uint32_t sequence = command.sequence_id;
         const uint64_t generation_before_send = state_generation.load();
         if (!send_once()) return RetCode::SEND_FAILED;
-        return wait_for_ack(sequence, generation_before_send, timeout_ms)
-                   ? RetCode::SUCCESS
-                   : RetCode::TIMEOUT;
+        if (wait_for_ack(sequence, generation_before_send, timeout_ms)) return RetCode::SUCCESS;
+        if (phase) std::cerr << "[ControlApi] " << phase << " ACK timeout after "
+                             << timeout_ms << " ms, sequence=" << sequence << '\n';
+        return RetCode::TIMEOUT;
     }
 
     void sync_task_cmd_from_deg() {
@@ -727,8 +842,16 @@ struct ControlApi::Impl {
                 return RetCode::RECEIVE_FAILED;
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
+        // The enable handshake ends with a measured joint hold. Do not replay a
+        // previous relative Cartesian displacement when another group is enabled.
+        if (command.motion_type == MotionControl::kTask ||
+            command.motion_type == MotionControl::kTaskLine) {
+            command.motion_type = MotionControl::kJoint;
+            clear_task_cmd();
+            sync_task_cmd_from_deg();
+        }
         command.need_setting_update = true;
-        RetCode result = send_with_ack();
+        RetCode result = send_with_ack(kAckTimeoutMs, "settings update");
         if (result != RetCode::SUCCESS) return result;
 
         // The settings packet makes rt_control refresh feedback without
@@ -737,7 +860,7 @@ struct ControlApi::Impl {
         // JointCmd values.
         hold_all_groups_at_current_position();
         command.need_setting_update = false;
-        result = send_with_ack();
+        result = send_with_ack(kAckTimeoutMs, "hold measured positions");
         if (result == RetCode::SUCCESS) sync_joint_target_cache_from_command();
         return result;
     }
@@ -837,6 +960,11 @@ struct ControlApi::Impl {
         }
     }
 
+    InterpolationMethod point_profile() const {
+        return config["panel"]["general"]["point_profile"].as<std::string>("Quintic") == "DoubleS"
+            ? InterpolationMethod::kDoubleS : InterpolationMethod::kQuintic;
+    }
+
     void apply_joint_motion_profile(bool follow, uint8_t trajectory_mode,
                                     uint16_t radio, uint16_t speed_ratio = 0) {
         command.motion_type = MotionControl::kJoint;
@@ -854,7 +982,7 @@ struct ControlApi::Impl {
 
         if (!follow) {
             command.arm_target_mode = PanelTargetMode::kSinglePoint;
-            command.interpolation_type = InterpolationMethod::kQuintic;
+            command.interpolation_type = point_profile();
             command.InterpolationAccTime =
                 config["panel"]["general"]["acc_time"].as<float>();
         } else if (trajectory_mode == 0) {
@@ -915,18 +1043,23 @@ struct ControlApi::Impl {
                 command.TaskCmdDeg[arm][axis] = 0.0F;
     }
 
-    void apply_task_profile(MotionControl motion, uint16_t speed_ratio, float acc_time) {
+    void apply_task_profile(MotionControl motion, uint16_t speed_ratio, float acc_time,
+                            bool point_to_point = false) {
         command.motion_type = motion;
         command.task_orien_type = OrientControl::kEnd;
         command.arm_target_mode = PanelTargetMode::kSinglePoint;
         command.target_type = ControlType::kPosition;
         command.actuator_mode = ControlType::kPosition;
         command.reset_control_mem = true;
-        command.interpolation_type = InterpolationMethod::kQuintic;
+        command.interpolation_type = point_to_point ? point_profile() : InterpolationMethod::kQuintic;
         command.interpolation_speed_ratio = clamp_speed_ratio(speed_ratio);
         command.InterpolationAccTime =
             acc_time > 0.0F ? acc_time
                             : config["panel"]["general"]["acc_time"].as<float>();
+        if (motion == MotionControl::kTask && command.interpolation_type == InterpolationMethod::kDoubleS &&
+            speed_ratio == 0 && command.InterpolationAccTime <= 0.0F) {
+            command.InterpolationAccTime = 5.0F;
+        }
         command.InterpolationConstVelTime = 0.0F;
     }
 
@@ -1100,7 +1233,7 @@ struct ControlApi::Impl {
                                    const std::vector<float>& target_tool_pose,
                                    uint16_t speed_ratio,
                                    float acc_time,
-                                   bool& sent_motion) {
+                                   bool& sent_motion, bool require_valid_feedback) {
         if (!received_state.load()) return RetCode::RECEIVE_FAILED;
         if (target_tool_pose.size() !=
             arm_indices.size() * static_cast<size_t>(kToolPoseSize)) {
@@ -1108,7 +1241,11 @@ struct ControlApi::Impl {
         }
 
         const PlannerState snapshot = state_snapshot();
-        apply_task_profile(motion, speed_ratio, acc_time);
+        if (require_valid_feedback) {
+            for (int arm : arm_indices)
+                if (!valid_tool_feedback(snapshot.ToolPose[arm])) return RetCode::RECEIVE_FAILED;
+        }
+        apply_task_profile(motion, speed_ratio, acc_time, true);
         command.actuator_mode = position_move_actuator_mode;
         if (motion == MotionControl::kTask) command.reset_interpolation = true;
         fill_task_line_deltas_for_arms(snapshot, arm_indices, target_tool_pose);
@@ -1123,7 +1260,8 @@ struct ControlApi::Impl {
 
     RetCode move_tool(MotionControl motion, Group group,
                       const std::vector<float>& target_tool_pose,
-                      uint16_t speed_ratio, float acc_time) {
+                      uint16_t speed_ratio, float acc_time,
+                      const ToolArrivalWindow* window = nullptr, const TcpProximity* proximity = nullptr) {
         if (streaming_active.load() || tool_streaming_active.load())
             return RetCode::CONTROLLER_ERROR;
         std::lock_guard<std::mutex> lock(command_mutex);
@@ -1141,11 +1279,11 @@ struct ControlApi::Impl {
         }
         bool sent_motion = false;
         const RetCode sent = send_task_command(motion, arm_indices, target_tool_pose,
-                                               speed_ratio, acc_time, sent_motion);
+                                               speed_ratio, acc_time, sent_motion, window != nullptr || proximity);
         if (sent != RetCode::SUCCESS) return sent;
-        return wait_until_reached(arm_indices, [&] {
-            return tool_pose_reached(arm_indices, target_tool_pose);
-        }, motion == MotionControl::kTaskLine && sent_motion);
+        return wait_until_reached(arm_indices, [&](const PlannerState& snapshot) {
+            return tool_pose_reached(snapshot, arm_indices, target_tool_pose, window);
+        }, motion == MotionControl::kTaskLine && sent_motion, window != nullptr, proximity, sent_motion);
     }
 
     void switch_target_type(ControlType target_type, ControlType actuator_mode) {
@@ -1227,10 +1365,28 @@ RetCode ControlApi::move_line(Group group,
     return impl_->move_tool(MotionControl::kTaskLine, group, target_tool_pose, speed_ratio, acc_time);
 }
 
+RetCode ControlApi::move_line_with_proximity(Group group, const TcpProximity& proximity,
+                                             uint16_t speed_ratio, float acc_time) {
+    if (!valid_proximity(group, proximity)) return RetCode::CONTROLLER_ERROR;
+    return impl_->move_tool(MotionControl::kTaskLine, group, proximity.pose, speed_ratio,
+                            acc_time, nullptr, &proximity);
+}
+
 RetCode ControlApi::move_pose(Group group,
                               const std::vector<float>& target_tool_pose,
                               uint16_t speed_ratio, float acc_time) {
     return impl_->move_tool(MotionControl::kTask, group, target_tool_pose, speed_ratio, acc_time);
+}
+
+RetCode ControlApi::move_pose_until_near(Group group, const std::vector<float>& target_tool_pose,
+                                         uint16_t speed_ratio, float position_tolerance_m,
+                                         float orientation_tolerance_rad, float acc_time) {
+    if (!std::isfinite(position_tolerance_m) || position_tolerance_m <= 0.0F ||
+        !std::isfinite(orientation_tolerance_rad) || orientation_tolerance_rad <= 0.0F ||
+        speed_ratio == 0 || speed_ratio > 100 || !std::isfinite(acc_time) || acc_time < 0.0F)
+        return RetCode::CONTROLLER_ERROR;
+    const ToolArrivalWindow window{position_tolerance_m, orientation_tolerance_rad};
+    return impl_->move_tool(MotionControl::kTask, group, target_tool_pose, speed_ratio, acc_time, &window);
 }
 
 std::tuple<RetCode, std::vector<float>>
@@ -1252,6 +1408,37 @@ ControlApi::get_tool_pose(Group group) const {
 RetCode ControlApi::move_joint(Group group, const std::vector<float>& joints,
                                bool follow, uint8_t trajectory_mode, uint16_t radio,
                                uint16_t speed_ratio) {
+    return move_joint_impl(group, joints, follow, trajectory_mode, radio, speed_ratio, nullptr, kJointReachTolRad);
+}
+
+RetCode ControlApi::move_joint_with_proximity(Group group, const std::vector<float>& joints,
+                                              const TcpProximity& proximity, uint16_t speed_ratio) {
+    if (!valid_proximity(group, proximity)) return RetCode::CONTROLLER_ERROR;
+    return move_joint_impl(group, joints, false, 0, 0, speed_ratio, &proximity, kJointReachTolRad);
+}
+
+RetCode ControlApi::move_joint_with_tolerance(Group group, const std::vector<float>& joints,
+                                              uint8_t trajectory_mode, uint16_t radio, uint16_t speed_ratio,
+                                              float tolerance_rad, const TcpProximity* proximity) {
+    if (!std::isfinite(tolerance_rad) || tolerance_rad <= 0.0F ||
+        (proximity && !valid_proximity(group, *proximity))) return RetCode::CONTROLLER_ERROR;
+    return move_joint_impl(group, joints, false, trajectory_mode, radio, speed_ratio, proximity, tolerance_rad);
+}
+
+RetCode ControlApi::move_joint_with_joint_proximity(Group group, const std::vector<float>& joints,
+                                                    uint8_t trajectory_mode, uint16_t radio, uint16_t speed_ratio,
+                                                    float tolerance_rad, const JointProximity& near) {
+    if ((group != Group::LEFT_ARM && group != Group::RIGHT_ARM) || joints.size() != 7 ||
+        !std::isfinite(tolerance_rad) || tolerance_rad <= 0 ||
+        !std::isfinite(near.distance_rad) || near.distance_rad <= 0 || !near.on_near)
+        return RetCode::CONTROLLER_ERROR;
+    return move_joint_impl(group, joints, false, trajectory_mode, radio, speed_ratio,
+                           nullptr, tolerance_rad, &near);
+}
+
+RetCode ControlApi::move_joint_impl(Group group, const std::vector<float>& joints, bool follow,
+                                    uint8_t trajectory_mode, uint16_t radio, uint16_t speed_ratio,
+                                    const TcpProximity* proximity, float tolerance_rad, const JointProximity* joint_near) {
     if (impl_->tool_streaming_active.load()) return RetCode::CONTROLLER_ERROR;
     std::lock_guard<std::mutex> lock(impl_->command_mutex);
     const auto indices = impl_->group_indices(group);
@@ -1290,9 +1477,17 @@ RetCode ControlApi::move_joint(Group group, const std::vector<float>& joints,
 
     // High-follow calls must remain non-blocking so the caller can maintain <=10 ms cadence.
     if (follow) return RetCode::SUCCESS;
-    return impl_->wait_until_reached(indices, [&] {
-        return impl_->joints_reached(indices, joints);
-    });
+    bool notified = false;
+    return impl_->wait_until_reached(indices, [&](const PlannerState& snapshot) {
+        if (joint_near && !notified && indices.front() < snapshot.ArmSize &&
+            snapshot.JointSize[indices.front()] == 7 &&
+            impl_->joints_reached(snapshot, indices, joints, joint_near->distance_rad)) {
+            notified = true;
+            joint_near->on_near();
+        }
+        return impl_->joints_reached(snapshot, indices, joints, tolerance_rad) &&
+               impl_->interpolation_complete(snapshot, indices, joints);
+    }, false, true, proximity, true, true);
 }
 
 RetCode ControlApi::set_joint_target(Group group,
@@ -1445,6 +1640,28 @@ bool ControlApi::is_dual_arm_tool_line_auto_flush() const {
     return impl_->tool_streaming_active.load();
 }
 
+std::tuple<RetCode, JointFeedback> ControlApi::get_joint_feedback(Group group) const {
+    const auto indices = impl_->group_indices(group);
+    const auto sample = impl_->state_snapshot();
+    if (indices.empty() || sample.send_timestamp <= 0 ||
+        FeedbackClock::now() - sample.received_at >= std::chrono::milliseconds(kAckTimeoutMs))
+        return {RetCode::RECEIVE_FAILED, {}};
+
+    JointFeedback feedback{sample.received_at, {}, {}};
+    for (int arm : indices) {
+        if (arm >= sample.ArmSize || sample.JointSize[arm] != impl_->joint_sizes[arm])
+            return {RetCode::RECEIVE_FAILED, {}};
+        for (int joint = 0; joint < sample.JointSize[arm]; ++joint) {
+            const float q = sample.JointPos[arm][joint];
+            const float dq = sample.JointVel[arm][joint];
+            if (!std::isfinite(q) || !std::isfinite(dq)) return {RetCode::RECEIVE_FAILED, {}};
+            feedback.positions.push_back(q);
+            feedback.velocities.push_back(dq);
+        }
+    }
+    return {RetCode::SUCCESS, std::move(feedback)};
+}
+
 std::tuple<RetCode, std::vector<float>> ControlApi::get_joint(Group group) const {
     const auto indices = impl_->group_indices(group);
     if (indices.empty() || !impl_->received_state.load()) return {RetCode::RECEIVE_FAILED, {}};
@@ -1455,6 +1672,33 @@ std::tuple<RetCode, std::vector<float>> ControlApi::get_joint(Group group) const
         for (int joint = 0; joint < impl_->joint_sizes[arm]; ++joint)
             result.push_back(snapshot.JointPos[arm][joint]);
     return {RetCode::SUCCESS, result};
+}
+
+std::tuple<RetCode, std::vector<float>>
+ControlApi::get_fresh_joint(Group group) const {
+    const auto indices = impl_->group_indices(group);
+    if (indices.empty()) return {RetCode::RECEIVE_FAILED, {}};
+    std::unique_lock<std::mutex> lock(impl_->state_mutex);
+    const auto& sample = impl_->state;
+    const auto stamp = sample.send_timestamp;
+    const auto session = sample.session;
+    if (!impl_->feedback_changed.wait_for(lock, std::chrono::milliseconds(kAckTimeoutMs), [&] {
+            return sample.session != session || sample.send_timestamp > stamp;
+        }) || sample.session != session || sample.send_timestamp <= 0 ||
+        sample.ArmSize != impl_->joint_sizes.size())
+        return {RetCode::RECEIVE_FAILED, {}};
+
+    std::vector<float> joints;
+    joints.reserve(impl_->expected_joint_count(group));
+    for (int arm : indices) {
+        if (arm >= sample.ArmSize || sample.JointSize[arm] != impl_->joint_sizes[arm])
+            return {RetCode::RECEIVE_FAILED, {}};
+        for (int j = 0; j < impl_->joint_sizes[arm]; ++j) {
+            if (!std::isfinite(sample.JointPos[arm][j])) return {RetCode::RECEIVE_FAILED, {}};
+            joints.push_back(sample.JointPos[arm][j]);
+        }
+    }
+    return {RetCode::SUCCESS, std::move(joints)};
 }
 
 std::tuple<RetCode, std::vector<float>>

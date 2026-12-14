@@ -1,8 +1,11 @@
 #ifndef DUAL_ARM_V2_2_CONTROL_API_H
 #define DUAL_ARM_V2_2_CONTROL_API_H
 
+#include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <functional>
 #include <string>
 #include <tuple>
 #include <unordered_map>
@@ -35,8 +38,31 @@ enum class State : uint8_t {
     ERROR = 2,
 };
 
+// One-shot measured TCP proximity notification on the calling motion thread.
+struct TcpProximity {
+    std::vector<float> pose;  // x,y,z (m), qw,qx,qy,qz
+    float distance_m;
+    float angle_rad;
+    // Receives the seven measured joints. Return promptly; do not issue SDK commands here.
+    std::function<void(const std::vector<float>&)> on_near;
+};
+
+struct JointProximity {
+    float distance_rad;  // Maximum absolute error across the seven commanded joints.
+    std::function<void()> on_near;
+};
+
+struct JointFeedback {
+    std::chrono::steady_clock::time_point received_at;
+    std::vector<float> positions;
+    std::vector<float> velocities;
+};
+
 class ControlApi {
 public:
+    // Angular arrival tolerance for each commanded joint or for the TCP orientation.
+    static constexpr float kAngularReachTolRad = 2.0F * 0.01745329252F;
+
     explicit ControlApi(const std::string& config_prefix_path);
     ~ControlApi();
 
@@ -46,8 +72,9 @@ public:
     RetCode set_group(Group group, bool enable);
     std::tuple<RetCode, std::vector<State>> get_group_state(Group group) const;
 
-    // Low follow (follow=false): send one quintic point, then block until each
-    // commanded joint is within 0.01 deg for 3 samples, or TIMEOUT at 20 s.
+    // Low follow (follow=false): send one point using panel.general.point_profile
+    // and wait for interpolation to finish and measured joints to be within
+    // 0.5 deg for 3 fresh samples, or TIMEOUT at 30 s.
     // speed_ratio 0 keeps the full joint-velocity soft limit; 1..100 scales
     // that limit. Above 100 returns CONTROLLER_ERROR. acc_time from config.yaml
     // is still the planned duration when it fits under the scaled limit.
@@ -58,12 +85,24 @@ public:
                        bool follow = false, uint8_t trajectory_mode = 0,
                        uint16_t radio = 0, uint16_t speed_ratio = 50);
 
+    RetCode move_joint_with_proximity(Group group, const std::vector<float>& joints,
+                                      const TcpProximity& proximity, uint16_t speed_ratio = 50);
+    // Blocking MoveJ with per-command joint arrival tolerance, in radians.
+    RetCode move_joint_with_tolerance(Group group, const std::vector<float>& joints,
+                                      uint8_t trajectory_mode, uint16_t radio, uint16_t speed_ratio,
+                                      float tolerance_rad, const TcpProximity* proximity = nullptr);
+    RetCode move_joint_with_joint_proximity(Group group, const std::vector<float>& joints,
+                                            uint8_t trajectory_mode, uint16_t radio, uint16_t speed_ratio,
+                                            float tolerance_rad, const JointProximity& near);
+    RetCode move_line_with_proximity(Group group, const TcpProximity& proximity,
+                                     uint16_t speed_ratio = 50, float acc_time = 0.0F);
+
     // Cartesian line move (MoveL), matching dual_arm_sdk moveToolLine / kTaskLine.
     // target_tool_pose layout per arm: x, y, z (m), qw, qx, qy, qz — same frame as
     // get_tool_pose() / PlannerState ToolPose. LEFT_ARM or RIGHT_ARM -> 7 floats;
     // ALL -> 14 floats (left arm then right arm; head is held with zero task delta).
-    // Blocks until each commanded tool pose is within 0.5 mm and 0.1 deg for 3
-    // samples, or TIMEOUT at 20 s. Tracking faults return CONTROLLER_ERROR.
+    // Blocks until each commanded tool pose is within 0.5 mm and 0.01 deg for 3
+    // samples, or TIMEOUT at 30 s. Tracking faults return CONTROLLER_ERROR.
     RetCode move_line(Group group, const std::vector<float>& target_tool_pose,
                       uint16_t speed_ratio = 50, float acc_time = 0.0f);
 
@@ -71,6 +110,13 @@ public:
     // then interpolate in joint space (kTask). Blocks until the TCP arrives.
     RetCode move_pose(Group group, const std::vector<float>& target_tool_pose,
                       uint16_t speed_ratio = 50, float acc_time = 0.0f);
+
+    // Send the same absolute MoveP target as move_pose(). Return once three fresh
+    // feedback samples are within both caller-supplied tolerances, so a subsequent
+    // motion can take over while the tool is still moving.
+    RetCode move_pose_until_near(Group group, const std::vector<float>& target_tool_pose,
+                                 uint16_t speed_ratio, float position_tolerance_m,
+                                 float orientation_tolerance_rad, float acc_time = 0.0f);
 
     // Read current tool pose feedback (7 floats per arm: x,y,z,qw,qx,qy,qz).
     std::tuple<RetCode, std::vector<float>> get_tool_pose(Group group) const;
@@ -113,7 +159,11 @@ public:
     void stop_dual_arm_tool_line_auto_flush();
     bool is_dual_arm_tool_line_auto_flush() const;
 
+    // Nonblocking snapshot. Returns RECEIVE_FAILED if the feedback is stale.
+    std::tuple<RetCode, JointFeedback> get_joint_feedback(Group group) const;
     std::tuple<RetCode, std::vector<float>> get_joint(Group group) const;
+    // Wait up to 200 ms for a new, same-session joint measurement (radians).
+    std::tuple<RetCode, std::vector<float>> get_fresh_joint(Group group) const;
     std::tuple<RetCode, std::vector<float>> get_joint_velocity(Group group) const;
 
     std::vector<float> set_joint_max_speed(Group group, const std::vector<float>& joint_limit);
@@ -141,6 +191,9 @@ public:
     RetCode stop_teach_mode();
 
 private:
+    RetCode move_joint_impl(Group group, const std::vector<float>& joints, bool follow,
+                            uint8_t trajectory_mode, uint16_t radio, uint16_t speed_ratio,
+                            const TcpProximity* proximity, float tolerance_rad, const JointProximity* joint_near = nullptr);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

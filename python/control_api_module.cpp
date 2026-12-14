@@ -65,8 +65,8 @@ PYBIND11_MODULE(dual_arm_v2_2_sdk, m) {
              py::arg("speed_ratio") = 0,
              py::call_guard<py::gil_scoped_release>(),
              "Moves one group to an absolute joint target (rad). follow=False "
-             "waits for the controller ack, then blocks until each commanded "
-             "joint is within 0.01 deg for 3 samples (20 s timeout). speed_ratio "
+             "waits for the controller ack, then blocks until interpolation is complete "
+             "and each joint is within 0.5 deg for 3 fresh samples (30 s arrival timeout). speed_ratio "
              "0 keeps the full joint-velocity soft limit; 1..100 scales it, and "
              "values above 100 are rejected. follow=True returns after the packet "
              "is sent and must be re-sent at <=10 ms; speed_ratio is ignored. "
@@ -80,7 +80,7 @@ PYBIND11_MODULE(dual_arm_v2_2_sdk, m) {
              py::arg("acc_time") = 0.0f, py::call_guard<py::gil_scoped_release>(),
              "Blocking Cartesian straight line (kTaskLine) to an absolute tool "
              "pose. After the controller ack, waits until each commanded tool is "
-             "within 0.5 mm and 0.1 deg for 3 samples, or TIMEOUT at 20 s. "
+             "within 0.5 mm and 0.01 deg for 3 samples, or TIMEOUT at 30 s. "
              "Rejected while joint or tool-line auto-flush streaming is active.")
         .def("move_pose", &ControlApi::move_pose, py::arg("group"),
              py::arg("target_tool_pose"), py::arg("speed_ratio") = 50,
@@ -158,6 +158,9 @@ PYBIND11_MODULE(dual_arm_v2_2_sdk, m) {
         // --- Feedback queries (needed to close the streaming loops) ---
         .def("get_joint", &ControlApi::get_joint, py::arg("group"),
              "Returns (RetCode, [joint positions in rad]).")
+        .def("get_fresh_joint", &ControlApi::get_fresh_joint, py::arg("group"),
+             py::call_guard<py::gil_scoped_release>(),
+             "Waits for a new feedback frame and returns joint angles in radians.")
         .def("get_joint_velocity", &ControlApi::get_joint_velocity, py::arg("group"),
              "Returns (RetCode, [joint velocities in rad/s]).")
         .def("get_tool_pose", &ControlApi::get_tool_pose, py::arg("group"),

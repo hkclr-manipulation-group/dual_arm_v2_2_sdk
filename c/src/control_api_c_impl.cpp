@@ -495,24 +495,25 @@ extern "C" int dual_arm_is_dual_arm_tool_line_auto_flush(
     }
 }
 
-extern "C" dual_arm_ret_code_t dual_arm_get_joint(dual_arm_control_api_t* api,
-                                                  dual_arm_group_t group,
-                                                  float* out_joints,
-                                                  size_t out_capacity,
-                                                  size_t* out_count) {
+namespace {
+using JointReader = decltype(&dual_arm_v2_2_sdk::ControlApi::get_joint);
+
+dual_arm_ret_code_t read_joint_feedback(dual_arm_control_api_t* api, dual_arm_group_t group,
+                                       float* out, size_t out_capacity, size_t* out_count,
+                                       JointReader reader) {
     if (api == nullptr || api->cpp == nullptr) {
         set_last_error("Invalid API handle");
         return DUAL_ARM_RET_CONTROLLER_ERROR;
     }
     try {
-        const auto [code, joints] = api->cpp->get_joint(to_cpp_group(group));
+        const auto [code, joints] = (api->cpp->*reader)(to_cpp_group(group));
         if (code != dual_arm_v2_2_sdk::RetCode::SUCCESS) {
             if (out_count != nullptr) {
                 *out_count = 0;
             }
             return to_c_ret(code);
         }
-        if (!copy_float_vector(joints, out_joints, out_capacity, out_count)) {
+        if (!copy_float_vector(joints, out, out_capacity, out_count)) {
             return DUAL_ARM_RET_CONTROLLER_ERROR;
         }
         return DUAL_ARM_RET_SUCCESS;
@@ -521,32 +522,27 @@ extern "C" dual_arm_ret_code_t dual_arm_get_joint(dual_arm_control_api_t* api,
         return DUAL_ARM_RET_CONTROLLER_ERROR;
     }
 }
+}  // namespace
+
+extern "C" dual_arm_ret_code_t dual_arm_get_joint(dual_arm_control_api_t* api,
+                                                  dual_arm_group_t group, float* out_joints,
+                                                  size_t out_capacity, size_t* out_count) {
+    return read_joint_feedback(api, group, out_joints, out_capacity, out_count,
+                               &dual_arm_v2_2_sdk::ControlApi::get_joint);
+}
+
+extern "C" dual_arm_ret_code_t dual_arm_get_fresh_joint(dual_arm_control_api_t* api,
+                                                        dual_arm_group_t group, float* out_joints,
+                                                        size_t out_capacity, size_t* out_count) {
+    return read_joint_feedback(api, group, out_joints, out_capacity, out_count,
+                               &dual_arm_v2_2_sdk::ControlApi::get_fresh_joint);
+}
 
 extern "C" dual_arm_ret_code_t dual_arm_get_joint_velocity(
     dual_arm_control_api_t* api, dual_arm_group_t group, float* out_velocities,
     size_t out_capacity, size_t* out_count) {
-    if (api == nullptr || api->cpp == nullptr) {
-        set_last_error("Invalid API handle");
-        return DUAL_ARM_RET_CONTROLLER_ERROR;
-    }
-    try {
-        const auto [code, velocities] =
-            api->cpp->get_joint_velocity(to_cpp_group(group));
-        if (code != dual_arm_v2_2_sdk::RetCode::SUCCESS) {
-            if (out_count != nullptr) {
-                *out_count = 0;
-            }
-            return to_c_ret(code);
-        }
-        if (!copy_float_vector(velocities, out_velocities, out_capacity,
-                               out_count)) {
-            return DUAL_ARM_RET_CONTROLLER_ERROR;
-        }
-        return DUAL_ARM_RET_SUCCESS;
-    } catch (const std::exception& ex) {
-        set_last_error(ex);
-        return DUAL_ARM_RET_CONTROLLER_ERROR;
-    }
+    return read_joint_feedback(api, group, out_velocities, out_capacity, out_count,
+                               &dual_arm_v2_2_sdk::ControlApi::get_joint_velocity);
 }
 
 extern "C" dual_arm_ret_code_t dual_arm_set_joint_max_speed(

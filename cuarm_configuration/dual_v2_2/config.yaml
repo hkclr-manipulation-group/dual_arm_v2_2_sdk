@@ -38,7 +38,7 @@ rt_control:
   port: 11201
   robotics_library: pinocchio
   hardware_simulation: false
-  save_log: false # true to save log_*.txt.gz under cuarm_rt_control/build
+  save_log: true # true to save log_*.txt.gz under cuarm_rt_control/build
 curobo: {}
   # import_yaml: curobo/with_gripper.yaml
   # import_yaml: curobo/no_gripper.yaml
