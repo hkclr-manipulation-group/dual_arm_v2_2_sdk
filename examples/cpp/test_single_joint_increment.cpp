@@ -40,7 +40,7 @@ using example::wait_for_joint_state;
 
 namespace {
 
-constexpr float kMaxSpeedDegS = 10.0F;
+constexpr float kMaxSpeedDegS =200.0F;
 constexpr float kPositionToleranceDeg = 0.5F;
 constexpr int kReachTimeoutSeconds = 20;
 

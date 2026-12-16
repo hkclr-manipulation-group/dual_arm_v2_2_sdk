@@ -201,6 +201,20 @@ export LD_LIBRARY_PATH=$PWD/lib:$LD_LIBRARY_PATH
 
 ## API 概览
 
+### 按动作配置电机控制模式
+
+在传给 `ControlApi` 的目录下，编辑 `config.yaml` 的 `panel.general`。例如，以下配置让 MoveJ（含 blended）走速度环，MoveL 走位置环。
+
+```yaml
+panel:
+  general:
+    actuator_mode: Velocity
+    movej_actuator_mode: Velocity
+    movel_actuator_mode: Position
+```
+
+两个可选字段分别用于非跟随的 `move_joint` 系列和 `move_line` 系列，只接受 `Position` 或 `Velocity`。省略任一字段时，该动作沿用 `actuator_mode`。MovePose、跟随和流式接口保持原有行为。修改后需重新创建 `ControlApi` 实例。
+
 ### `move_joint` 模式映射
 
 | SDK 模式 | rt_control 目标模式 | 插值 |

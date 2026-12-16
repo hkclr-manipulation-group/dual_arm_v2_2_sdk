@@ -11,6 +11,7 @@
 #include <iomanip>
 #include <iostream>
 #include <mutex>
+#include <stdexcept>
 #include <thread>
 
 #include <yaml-cpp/yaml.h>
@@ -36,6 +37,7 @@ constexpr float kTaskOriEpsDeg = kTaskOriEpsRad * kRadToDeg;
 // Feedback "arrived" window. Packet ACK is not arrival: quintic keeps running
 // after the planner echoes the sequence.
 constexpr float kJointReachTolRad = 0.5F * kDegToRad;
+constexpr bool kWaitForJointInterpolationEnd = false;
 constexpr float kSlicerDoneTolRad = 1.0e-6F;
 constexpr float kToolPosReachTolM = 0.0005F;
 constexpr float kToolRotReachTolRad = 0.01F * kDegToRad;
@@ -222,6 +224,8 @@ struct ControlApi::Impl {
     std::condition_variable feedback_changed;
     std::mutex command_mutex;
     ControlType position_move_actuator_mode = ControlType::kPosition;
+    ControlType movej_actuator_mode = ControlType::kPosition;
+    ControlType movel_actuator_mode = ControlType::kPosition;
     std::vector<int> joint_sizes;
     std::vector<std::string> gripper_names;
     std::vector<std::vector<float>> max_acceleration;
@@ -293,8 +297,19 @@ struct ControlApi::Impl {
 
     void initialize_command() {
         const auto arms = config["robot"]["arm"];
-        if (config["panel"]["general"]["actuator_mode"].as<std::string>("Position") == "Velocity")
+        const auto general = config["panel"]["general"];
+        if (general["actuator_mode"].as<std::string>("Position") == "Velocity")
             position_move_actuator_mode = ControlType::kVelocity;
+        const auto motion_mode = [&](const char* key) {
+            const auto mode = general[key];
+            if (!mode.IsDefined()) return position_move_actuator_mode;
+            if (mode.IsScalar() && mode.Scalar() == "Position") return ControlType::kPosition;
+            if (mode.IsScalar() && mode.Scalar() == "Velocity") return ControlType::kVelocity;
+            throw std::invalid_argument(std::string("panel.general.") + key +
+                                        " must be Position or Velocity");
+        };
+        movej_actuator_mode = motion_mode("movej_actuator_mode");
+        movel_actuator_mode = motion_mode("movel_actuator_mode");
         command.connection_state = ConnectionState::kRemote;
         // The planner starts with received_sequence_id == 0. Starting at 1
         // prevents an unsolicited startup state from being mistaken for the
@@ -844,6 +859,8 @@ struct ControlApi::Impl {
         }
         // The enable handshake ends with a measured joint hold. Do not replay a
         // previous relative Cartesian displacement when another group is enabled.
+        if (command.arm_target_mode == PanelTargetMode::kBlendedSinglePoint)
+            command.arm_target_mode = PanelTargetMode::kSinglePoint;
         if (command.motion_type == MotionControl::kTask ||
             command.motion_type == MotionControl::kTaskLine) {
             command.motion_type = MotionControl::kJoint;
@@ -1246,7 +1263,8 @@ struct ControlApi::Impl {
                 if (!valid_tool_feedback(snapshot.ToolPose[arm])) return RetCode::RECEIVE_FAILED;
         }
         apply_task_profile(motion, speed_ratio, acc_time, true);
-        command.actuator_mode = position_move_actuator_mode;
+        command.actuator_mode = motion == MotionControl::kTaskLine
+            ? movel_actuator_mode : position_move_actuator_mode;
         if (motion == MotionControl::kTask) command.reset_interpolation = true;
         fill_task_line_deltas_for_arms(snapshot, arm_indices, target_tool_pose);
         hold_joints_at_feedback();
@@ -1417,6 +1435,14 @@ RetCode ControlApi::move_joint_with_proximity(Group group, const std::vector<flo
     return move_joint_impl(group, joints, false, 0, 0, speed_ratio, &proximity, kJointReachTolRad);
 }
 
+RetCode ControlApi::move_joint_blended(Group group, const std::vector<float>& joints,
+                                      float tolerance_rad, uint16_t speed_ratio) {
+    if ((group != Group::LEFT_ARM && group != Group::RIGHT_ARM) ||
+        !std::isfinite(tolerance_rad) || tolerance_rad <= 0.0F)
+        return RetCode::CONTROLLER_ERROR;
+    return move_joint_impl(group, joints, false, 0, 0, speed_ratio, nullptr, tolerance_rad, nullptr, true);
+}
+
 RetCode ControlApi::move_joint_with_tolerance(Group group, const std::vector<float>& joints,
                                               uint8_t trajectory_mode, uint16_t radio, uint16_t speed_ratio,
                                               float tolerance_rad, const TcpProximity* proximity) {
@@ -1438,7 +1464,8 @@ RetCode ControlApi::move_joint_with_joint_proximity(Group group, const std::vect
 
 RetCode ControlApi::move_joint_impl(Group group, const std::vector<float>& joints, bool follow,
                                     uint8_t trajectory_mode, uint16_t radio, uint16_t speed_ratio,
-                                    const TcpProximity* proximity, float tolerance_rad, const JointProximity* joint_near) {
+                                    const TcpProximity* proximity, float tolerance_rad,
+                                    const JointProximity* joint_near, bool blend) {
     if (impl_->tool_streaming_active.load()) return RetCode::CONTROLLER_ERROR;
     std::lock_guard<std::mutex> lock(impl_->command_mutex);
     const auto indices = impl_->group_indices(group);
@@ -1455,7 +1482,9 @@ RetCode ControlApi::move_joint_impl(Group group, const std::vector<float>& joint
     if (limit != RetCode::SUCCESS) return limit;
 
     impl_->apply_joint_motion_profile(follow, trajectory_mode, radio, speed_ratio);
-    impl_->command.actuator_mode = impl_->position_move_actuator_mode;
+    if (blend) impl_->command.arm_target_mode = PanelTargetMode::kBlendedSinglePoint;
+    impl_->command.actuator_mode = follow ? impl_->position_move_actuator_mode
+                                          : impl_->movej_actuator_mode;
     impl_->hold_unselected_groups(indices);
     size_t source = 0;
     for (int arm : indices)
@@ -1486,7 +1515,8 @@ RetCode ControlApi::move_joint_impl(Group group, const std::vector<float>& joint
             joint_near->on_near();
         }
         return impl_->joints_reached(snapshot, indices, joints, tolerance_rad) &&
-               impl_->interpolation_complete(snapshot, indices, joints);
+               (!kWaitForJointInterpolationEnd || blend ||
+                impl_->interpolation_complete(snapshot, indices, joints));
     }, false, true, proximity, true, true);
 }
 

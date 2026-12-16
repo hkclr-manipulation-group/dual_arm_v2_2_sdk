@@ -85,6 +85,11 @@ public:
                        bool follow = false, uint8_t trajectory_mode = 0,
                        uint16_t radio = 0, uint16_t speed_ratio = 50);
 
+    // Single-arm intermediate waypoint. Returns within tolerance while the RT
+    // trajectory may still be moving. Follow with another MoveJ.
+    RetCode move_joint_blended(Group group, const std::vector<float>& joints,
+                                float tolerance_rad, uint16_t speed_ratio = 50);
+
     RetCode move_joint_with_proximity(Group group, const std::vector<float>& joints,
                                       const TcpProximity& proximity, uint16_t speed_ratio = 50);
     // Blocking MoveJ with per-command joint arrival tolerance, in radians.
@@ -193,7 +198,8 @@ public:
 private:
     RetCode move_joint_impl(Group group, const std::vector<float>& joints, bool follow,
                             uint8_t trajectory_mode, uint16_t radio, uint16_t speed_ratio,
-                            const TcpProximity* proximity, float tolerance_rad, const JointProximity* joint_near = nullptr);
+                            const TcpProximity* proximity, float tolerance_rad,
+                            const JointProximity* joint_near = nullptr, bool blend = false);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

@@ -1,7 +1,7 @@
 """单臂蓝莓采摘流程：sensing → MoveL 伸出 → J7 旋转 90° → MoveJ 回 sensing → place。
 
 关节角单位为弧度。默认左臂，单个 ControlApi。每段 speed_ratio / acc_time
-在文件顶部 SEGMENT_SPEEDS 中配置，也可用命令行覆盖。
+在文件顶部 SEGMENT_SPEEDS 中配置，也可用命令行覆盖。注释 STEPS 中的某一行可跳过对应动作。
 
 用法：
     python3 examples/python/blueberry_pick.py
@@ -27,7 +27,7 @@ DEFAULT_RIGHT_CONFIG = (
     "/home/delia/dual_arm/cuarm_panel_control/cuarm_configuration/dual_v2_2")
 
 # --- 路点（rad）---
-# INIT_POSE = [1.57, -0.52, -0.0, 1.72, 0.0, 1.3, 0.0]
+INIT_POSE = [1.57, -0.52, 0.0, 1.72, 0.0, 1.3, 0.0]
 SENSING_POSE = [1.57, -0.197, -0.197, 1.52, 0.12, 1.03, 0.174]
 PLACE_POSE = [0.5909, -0.2404, -0.1558, 1.9624, 0.1199, 1.1174, 0.1201]
 #PLACE_POSE = [0.41905355, -0.23998277, 0.44121923, 1.80065619, -0.00034907, 1.33395515, 1.15087011]
@@ -37,12 +37,22 @@ DPOS_M = [0.0, 0.10, 0.0]
 # DRPY_DEG = [0.0, 0.0, 0.0]
 DRPY_DEG = [0.0, 0.0, 0.0]
 
+# 按顺序执行。注释掉一行即可跳过该动作。
+STEPS = (
+    # "to_init",        # 初始位
+    "to_sensing",       # 拍摄位
+    "movel_out",        # 沿 +Y 伸出
+    "rotate_j7",        # J7 旋转 90°
+    "back_to_sensing",  # 回拍摄位
+    "to_place",         # 放果位
+)
+
 # 每段速度。joint_speed / line_speed 为 move_joint / move_line 的 speed_ratio（0..100）。
 # line_acc 为 move_line 的 acc_time（秒）；0 表示用 config.yaml。
 SEGMENT_SPEEDS = {
     "to_init": {"joint_speed": 100},
     "to_sensing": {"joint_speed": 100},
-    "movel_out": {"line_speed": 100, "line_acc": 0.0},
+    "movel_out": {"line_speed": 50, "line_acc": 0.0},
     "rotate_j7": {"joint_speed": 100},
     "back_to_sensing": {"joint_speed": 100},
     "to_place": {"joint_speed": 100},
@@ -54,6 +64,7 @@ ARMS = {
 }
 
 DEG_TO_RAD = math.pi / 180.0
+BLEND_TOLERANCE_RAD = 0.5 * DEG_TO_RAD
 
 
 def euler_xyz_to_quat(rx, ry, rz):
@@ -110,9 +121,13 @@ class Timings:
         print(f"  {'TOTAL':<22} {self.total():8.3f} s")
 
 
-def timed_move_joint(api, group, joints, speed_ratio, name, timings):
+def timed_move_joint(api, group, joints, speed_ratio, name, timings, *, blended=False):
     t0 = time.monotonic()
-    code = api.move_joint(group, joints, False, 0, 0, speed_ratio)
+    if blended:
+        code = api.move_joint_blended(group, joints, tolerance_rad=BLEND_TOLERANCE_RAD,
+                                      speed_ratio=speed_ratio)
+    else:
+        code = api.move_joint(group, joints, False, 0, 0, speed_ratio)
     elapsed = time.monotonic() - t0
     timings.add(name, elapsed)
     return check(code, name)
@@ -158,6 +173,35 @@ def timed_move_line(api, group, pose, line_speed, line_acc, name, timings):
     return check(code, name)
 
 
+def move_out(api, group, speed_ratio, acc_time, timings):
+    code, tool_pose = api.get_tool_pose(group)
+    if not check(code, "get_tool_pose@before_movel_out") or len(tool_pose) < 7:
+        return False
+    euler_rad = [angle * DEG_TO_RAD for angle in DRPY_DEG]
+    target = offset_pose(tool_pose, DPOS_M, euler_rad)
+    return timed_move_line(api, group, target, speed_ratio, acc_time, "movel_out", timings)
+
+
+def rotate_j7(api, group, speed_ratio, timings):
+    code, joints = api.get_joint(group)
+    if not check(code, "get_joint@before_rotate_j7") or len(joints) != 7:
+        return False
+    lower = api.get_joint_min_limit(group)
+    upper = api.get_joint_max_limit(group)
+    if len(lower) != 7 or len(upper) != 7:
+        print("读取 J7 关节软限位失败。", file=sys.stderr)
+        return False
+    rotation = math.pi / 2
+    j7_target = next((angle for angle in (joints[6] + rotation, joints[6] - rotation)
+                      if lower[6] <= angle <= upper[6]), None)
+    if j7_target is None:
+        print("J7 在关节软限位内无法旋转 90°。", file=sys.stderr)
+        return False
+    target = list(joints)
+    target[6] = j7_target
+    return timed_move_joint(api, group, target, speed_ratio, "rotate_j7", timings, blended=True)
+
+
 def parse_args(argv):
     parser = argparse.ArgumentParser(description="单臂蓝莓采摘流程示例")
     parser.add_argument("config", nargs="?", help="含 config.yaml 的配置目录")
@@ -187,13 +231,14 @@ def resolve_config(arm_name, explicit):
 
 def main():
     args = parse_args(sys.argv)
-    speeds = {
-        "to_init": args.speed_joint_to_init,
-        "to_sensing": args.speed_joint_to_sensing,
-        "movel_out": (args.speed_line_out, args.acc_line_out),
-        "rotate_j7": args.speed_joint_rotate_j7,
-        "back_to_sensing": args.speed_joint_back,
-        "to_place": args.speed_joint_to_place,
+    if not STEPS:
+        print("没有启用运动步骤。")
+        return 0
+    joint_steps = {
+        "to_init": (INIT_POSE, args.speed_joint_to_init, False),
+        "to_sensing": (SENSING_POSE, args.speed_joint_to_sensing, False),
+        "back_to_sensing": (SENSING_POSE, args.speed_joint_back, True),
+        "to_place": (PLACE_POSE, args.speed_joint_to_place, False),
     }
 
     config = resolve_config(args.arm, args.config)
@@ -211,50 +256,16 @@ def main():
     print(f"arm={args.arm} config={config}")
     t_all = time.monotonic()
 
-    # if not timed_move_joint(api, group, INIT_POSE, speeds["to_init"],
-    #                         "to_init", timings):
-    #     return 1
-    if not timed_move_joint(api, group, SENSING_POSE, speeds["to_sensing"],
-                            "to_sensing", timings):
-        return 1
-
-    code, sensing_tool = api.get_tool_pose(group)
-    if not check(code, "get_tool_pose@sensing") or len(sensing_tool) < 7:
-        return 1
-    euler_rad = [d * DEG_TO_RAD for d in DRPY_DEG]
-    movel_target = offset_pose(sensing_tool, DPOS_M, euler_rad)
-    line_out_sp, line_out_acc = speeds["movel_out"]
-    if not timed_move_line(api, group, movel_target, line_out_sp, line_out_acc,
-                           "movel_out", timings):
-        return 1
-
-    code, joints = api.get_joint(group)
-    if not check(code, "get_joint@movel_out") or len(joints) != 7:
-        return 1
-    lower = api.get_joint_min_limit(group)
-    upper = api.get_joint_max_limit(group)
-    if len(lower) != 7 or len(upper) != 7:
-        print("读取 J7 关节软限位失败。", file=sys.stderr)
-        return 1
-    rotation = math.pi / 2
-    j7_target = next((angle for angle in (joints[6] + rotation, joints[6] - rotation)
-                      if lower[6] <= angle <= upper[6]), None)
-    if j7_target is None:
-        print("J7 在关节软限位内无法旋转 90°。", file=sys.stderr)
-        return 1
-    rotate_target = list(joints)
-    rotate_target[6] = j7_target
-    if not timed_move_joint(api, group, rotate_target, speeds["rotate_j7"],
-                            "rotate_j7", timings):
-        return 1
-
-    if not timed_move_joint(api, group, SENSING_POSE, speeds["back_to_sensing"],
-                            "back_to_sensing", timings):
-        return 1
-
-    if not timed_move_joint(api, group, PLACE_POSE, speeds["to_place"],
-                            "to_place", timings):
-        return 1
+    for step in STEPS:
+        if step == "movel_out":
+            ok = move_out(api, group, args.speed_line_out, args.acc_line_out, timings)
+        elif step == "rotate_j7":
+            ok = rotate_j7(api, group, args.speed_joint_rotate_j7, timings)
+        else:
+            target, speed_ratio, blended = joint_steps[step]
+            ok = timed_move_joint(api, group, target, speed_ratio, step, timings, blended=blended)
+        if not ok:
+            return 1
 
     wall = time.monotonic() - t_all
     timings.print_summary()

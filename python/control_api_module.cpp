@@ -71,6 +71,11 @@ PYBIND11_MODULE(dual_arm_v2_2_sdk, m) {
              "values above 100 are rejected. follow=True returns after the packet "
              "is sent and must be re-sent at <=10 ms; speed_ratio is ignored. "
              "Arms outside the group are held at their feedback pose.")
+        .def("move_joint_blended", &ControlApi::move_joint_blended, py::arg("group"),
+             py::arg("joints"), py::arg("tolerance_rad"), py::arg("speed_ratio") = 50,
+             py::call_guard<py::gil_scoped_release>(),
+             "Moves one arm through an intermediate joint target and returns within tolerance "
+             "even if the arm is still moving. Follow with another MoveJ.")
 
         // --- E. Cartesian line: direct MoveL (blocks until the tool pose is reached) ---
         // target_tool_pose: 7 floats per arm (x,y,z m + qw,qx,qy,qz). LEFT_ARM or
