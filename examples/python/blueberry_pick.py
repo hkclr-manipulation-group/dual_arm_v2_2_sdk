@@ -64,7 +64,7 @@ ARMS = {
 }
 
 DEG_TO_RAD = math.pi / 180.0
-BLEND_TOLERANCE_RAD = 0.5 * DEG_TO_RAD
+JOINT_TOLERANCE_RAD = 0.6 * DEG_TO_RAD
 
 
 def euler_xyz_to_quat(rx, ry, rz):
@@ -124,10 +124,12 @@ class Timings:
 def timed_move_joint(api, group, joints, speed_ratio, name, timings, *, blended=False):
     t0 = time.monotonic()
     if blended:
-        code = api.move_joint_blended(group, joints, tolerance_rad=BLEND_TOLERANCE_RAD,
+        code = api.move_joint_blended(group, joints, tolerance_rad=JOINT_TOLERANCE_RAD,
                                       speed_ratio=speed_ratio)
     else:
-        code = api.move_joint(group, joints, False, 0, 0, speed_ratio)
+        code = api.move_joint_with_tolerance(
+            group, joints, trajectory_mode=0, radio=0, speed_ratio=speed_ratio,
+            tolerance_rad=JOINT_TOLERANCE_RAD)
     elapsed = time.monotonic() - t0
     timings.add(name, elapsed)
     return check(code, name)

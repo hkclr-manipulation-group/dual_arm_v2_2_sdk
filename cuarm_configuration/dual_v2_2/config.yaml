@@ -8,7 +8,9 @@ panel:
   general:
     interpolation: Cos
     target_type: Position
-    actuator_mode: Position
+    actuator_mode: Position #Velocity
+    movej_actuator_mode: Position #Velocity
+    movel_actuator_mode: Position
     acc_time: 0
     vel_time: 1
     none_interpolation_saturation_adjust: 0.15

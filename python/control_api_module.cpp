@@ -12,6 +12,7 @@
 
 #include "control_api.h"
 
+#include <pybind11/functional.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
@@ -47,10 +48,23 @@ PYBIND11_MODULE(dual_arm_v2_2_sdk, m) {
         .value("ERROR", State::ERROR)
         .export_values();
 
+    py::class_<TcpProximity>(m, "TcpProximity")
+        .def(py::init<>())
+        .def_readwrite("pose", &TcpProximity::pose)
+        .def_readwrite("distance_m", &TcpProximity::distance_m)
+        .def_readwrite("angle_rad", &TcpProximity::angle_rad)
+        .def_readwrite("on_near", &TcpProximity::on_near,
+                       "Called once with seven measured joint angles. Return promptly "
+                       "and avoid calling SDK commands from the callback.");
+
     py::class_<ControlApi>(m, "ControlApi")
         .def(py::init<const std::string&>(), py::arg("config_prefix_path"),
              "config_prefix_path points at the dual_v2_2 configuration directory "
              "(the folder containing config.yaml).")
+        .def(py::init<const std::string&, const std::string&, const std::string&, const std::string&>(),
+             py::arg("config_prefix_path"), py::kw_only(), py::arg("actuator_mode"),
+             py::arg("movej_actuator_mode"), py::arg("movel_actuator_mode"),
+             "Override panel.general actuator modes for this instance (Position or Velocity).")
 
         // --- B. Enable / state ---
         .def("set_group", &ControlApi::set_group, py::arg("group"), py::arg("enable"),
@@ -76,6 +90,12 @@ PYBIND11_MODULE(dual_arm_v2_2_sdk, m) {
              py::call_guard<py::gil_scoped_release>(),
              "Moves one arm through an intermediate joint target and returns within tolerance "
              "even if the arm is still moving. Follow with another MoveJ.")
+        .def("move_joint_with_tolerance", &ControlApi::move_joint_with_tolerance,
+             py::arg("group"), py::arg("joints"), py::arg("trajectory_mode"),
+             py::arg("radio"), py::arg("speed_ratio"), py::arg("tolerance_rad"),
+             py::arg("proximity") = nullptr, py::call_guard<py::gil_scoped_release>(),
+             "Blocking MoveJ with a per-joint arrival tolerance in radians "
+             "and an optional TCP proximity callback.")
 
         // --- E. Cartesian line: direct MoveL (blocks until the tool pose is reached) ---
         // target_tool_pose: 7 floats per arm (x,y,z m + qw,qx,qy,qz). LEFT_ARM or
@@ -87,11 +107,27 @@ PYBIND11_MODULE(dual_arm_v2_2_sdk, m) {
              "pose. After the controller ack, waits until each commanded tool is "
              "within 0.5 mm and 0.01 deg for 3 samples, or TIMEOUT at 30 s. "
              "Rejected while joint or tool-line auto-flush streaming is active.")
+        .def("move_line_with_proximity", &ControlApi::move_line_with_proximity,
+             py::arg("group"), py::arg("proximity"), py::arg("speed_ratio") = 50,
+             py::arg("acc_time") = 0.0f, py::call_guard<py::gil_scoped_release>(),
+             "Blocking single-arm MoveL to proximity.pose with a one-shot TCP "
+             "proximity notification during the move.")
+        .def("move_line_with_tolerance", &ControlApi::move_line_with_tolerance,
+             py::arg("group"), py::arg("target_tool_pose"), py::arg("position_tolerance_m"),
+             py::arg("orientation_tolerance_rad"), py::arg("speed_ratio") = 50,
+             py::arg("acc_time") = 0.0f, py::arg("proximity") = nullptr,
+             py::call_guard<py::gil_scoped_release>(),
+             "Single-arm MoveL with independent arrival tolerances and optional TCP notification.")
         .def("move_pose", &ControlApi::move_pose, py::arg("group"),
              py::arg("target_tool_pose"), py::arg("speed_ratio") = 50,
              py::arg("acc_time") = 0.0f, py::call_guard<py::gil_scoped_release>(),
              "Blocking move to an absolute TCP pose using endpoint IK and "
              "joint-space interpolation (kTask). Uses the same pose format as move_line().")
+        .def("move_pose_until_near", &ControlApi::move_pose_until_near,
+             py::arg("group"), py::arg("target_tool_pose"), py::arg("speed_ratio"),
+             py::arg("position_tolerance_m"), py::arg("orientation_tolerance_rad"),
+             py::arg("acc_time") = 0.0f, py::call_guard<py::gil_scoped_release>(),
+             "MovePose with caller-supplied TCP arrival tolerances in meters and radians.")
 
         // --- D. Joint streaming: cache + manual flush + fixed-rate sender ---
         .def("set_joint_target", &ControlApi::set_joint_target, py::arg("group"),

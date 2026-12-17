@@ -260,8 +260,7 @@ struct ControlApi::Impl {
 
     static bool is_streaming_arm(int arm) { return arm == 0 || arm == 2; }
 
-    explicit Impl(const std::string& prefix) {
-        config = loadYamlConfig(prefix + "/config.yaml");
+    explicit Impl(YAML::Node settings) : config(std::move(settings)) {
         initialize_command();
 
         const auto panel = config["panel"];
@@ -298,8 +297,6 @@ struct ControlApi::Impl {
     void initialize_command() {
         const auto arms = config["robot"]["arm"];
         const auto general = config["panel"]["general"];
-        if (general["actuator_mode"].as<std::string>("Position") == "Velocity")
-            position_move_actuator_mode = ControlType::kVelocity;
         const auto motion_mode = [&](const char* key) {
             const auto mode = general[key];
             if (!mode.IsDefined()) return position_move_actuator_mode;
@@ -308,6 +305,8 @@ struct ControlApi::Impl {
             throw std::invalid_argument(std::string("panel.general.") + key +
                                         " must be Position or Velocity");
         };
+        if (general["actuator_mode"].as<std::string>("Position") == "Velocity")
+            position_move_actuator_mode = ControlType::kVelocity;
         movej_actuator_mode = motion_mode("movej_actuator_mode");
         movel_actuator_mode = motion_mode("movel_actuator_mode");
         command.connection_state = ConnectionState::kRemote;
@@ -647,10 +646,22 @@ struct ControlApi::Impl {
         auto last_generation = state_generation.load();
         const auto initial = state_snapshot();
         const bool track_command = proximity || joint_motion;
+        const auto timeout = [&](const char* reason, const SdkFeedback& feedback) {
+            if (joint_motion) {
+                std::cerr << "[MoveJ] " << reason << " expected_seq=" << command.sequence_id - 1
+                          << " feedback_seq=" << feedback.received_sequence_id
+                          << " expected_timestamp=" << command.send_timestamp
+                          << " echoed_timestamp=" << feedback.received_panel_command_timestamp
+                          << " feedback_age_ms="
+                          << std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 FeedbackClock::now() - feedback.received_at).count() << '\n';
+            }
+            return RetCode::TIMEOUT;
+        };
         if (track_command && sent_motion &&
             (initial.received_sequence_id != command.sequence_id - 1 ||
              initial.received_panel_command_timestamp != command.send_timestamp))
-            return RetCode::TIMEOUT;
+            return timeout("command mismatch after ACK", initial);
         auto last_stamp = initial.send_timestamp;
         bool notified = false;
         while (std::chrono::steady_clock::now() < deadline) {
@@ -659,11 +670,13 @@ struct ControlApi::Impl {
             const RetCode fault = motion_fault(snapshot, arm_indices, task_line);
             if (fault != RetCode::SUCCESS) return fault;
             if (track_command) {
-                if (snapshot.send_timestamp <= 0 || snapshot.session != initial.session ||
-                    snapshot.received_sequence_id != initial.received_sequence_id ||
-                    snapshot.received_panel_command_timestamp != initial.received_panel_command_timestamp ||
-                    FeedbackClock::now() - snapshot.received_at >= std::chrono::milliseconds(kAckTimeoutMs))
-                    return RetCode::TIMEOUT;
+                if (snapshot.send_timestamp <= 0 || snapshot.session != initial.session)
+                    return timeout("feedback session changed or invalid timestamp", snapshot);
+                if (snapshot.received_sequence_id != initial.received_sequence_id ||
+                    snapshot.received_panel_command_timestamp != initial.received_panel_command_timestamp)
+                    return timeout("active command changed", snapshot);
+                if (FeedbackClock::now() - snapshot.received_at >= std::chrono::milliseconds(kAckTimeoutMs))
+                    return timeout("feedback stale", snapshot);
                 if (snapshot.send_timestamp <= last_stamp) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(kReachPollMs));
                     continue;
@@ -690,7 +703,7 @@ struct ControlApi::Impl {
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(kReachPollMs));
         }
-        return RetCode::TIMEOUT;
+        return timeout("arrival timeout", state_snapshot());
     }
 
     RetCode send_with_ack(int timeout_ms = kAckTimeoutMs, const char* phase = nullptr) {
@@ -920,6 +933,11 @@ struct ControlApi::Impl {
         PlannerState acknowledged{};
         const bool received = wait_for_ack(sequence, generation_before_send,
                                            kAckTimeoutMs, &acknowledged);
+        if (!received) {
+            std::cerr << "[MoveJ] ACK missing or superseded, expected_seq=" << sequence
+                      << " feedback_seq=" << state_snapshot().received_sequence_id
+                      << " timeout_ms=" << kAckTimeoutMs << '\n';
+        }
         const RetCode result = !received ? RetCode::TIMEOUT :
             acknowledged.plan_result == PlanResult::kTargetOutOfRange ?
                 RetCode::TARGET_OUT_OF_RANGE : RetCode::SUCCESS;
@@ -1344,7 +1362,19 @@ struct ControlApi::Impl {
 };
 
 ControlApi::ControlApi(const std::string& config_prefix_path)
-    : impl_(std::make_unique<Impl>(config_prefix_path)) {}
+    : impl_(std::make_unique<Impl>(loadYamlConfig(config_prefix_path + "/config.yaml"))) {}
+
+ControlApi::ControlApi(const std::string& config_prefix_path, const std::string& actuator_mode,
+                       const std::string& movej_actuator_mode, const std::string& movel_actuator_mode) {
+    if (actuator_mode != "Position" && actuator_mode != "Velocity")
+        throw std::invalid_argument("actuator_mode must be Position or Velocity");
+    auto config = loadYamlConfig(config_prefix_path + "/config.yaml");
+    auto general = config["panel"]["general"];
+    general["actuator_mode"] = actuator_mode;
+    general["movej_actuator_mode"] = movej_actuator_mode;
+    general["movel_actuator_mode"] = movel_actuator_mode;
+    impl_ = std::make_unique<Impl>(std::move(config));
+}
 
 ControlApi::~ControlApi() {
     stop_dual_arm_tool_line_auto_flush();
@@ -1355,6 +1385,9 @@ RetCode ControlApi::set_group(Group group, bool enable) {
     std::lock_guard<std::mutex> lock(impl_->command_mutex);
     const auto indices = impl_->group_indices(group);
     if (indices.empty()) return RetCode::CONTROLLER_ERROR;
+    // Re-enabling after a velocity-mode move also holds measured positions in position mode.
+    if (enable && impl_->command.target_type == ControlType::kPosition)
+        impl_->command.actuator_mode = ControlType::kPosition;
     for (int arm : indices)
         for (int joint = 0; joint < impl_->joint_sizes[arm]; ++joint)
             impl_->command.enable_joint[arm][joint] = enable;
@@ -1388,6 +1421,21 @@ RetCode ControlApi::move_line_with_proximity(Group group, const TcpProximity& pr
     if (!valid_proximity(group, proximity)) return RetCode::CONTROLLER_ERROR;
     return impl_->move_tool(MotionControl::kTaskLine, group, proximity.pose, speed_ratio,
                             acc_time, nullptr, &proximity);
+}
+
+RetCode ControlApi::move_line_with_tolerance(Group group, const std::vector<float>& target_tool_pose,
+                                            float position_tolerance_m, float orientation_tolerance_rad,
+                                            uint16_t speed_ratio, float acc_time, const TcpProximity* proximity) {
+    if ((group != Group::LEFT_ARM && group != Group::RIGHT_ARM) ||
+        target_tool_pose.size() != kToolPoseSize || !valid_tool_pose(target_tool_pose.data()) ||
+        !std::isfinite(position_tolerance_m) || position_tolerance_m <= 0.0F ||
+        !std::isfinite(orientation_tolerance_rad) || orientation_tolerance_rad <= 0.0F ||
+        speed_ratio > 100 || !std::isfinite(acc_time) || acc_time < 0.0F ||
+        (proximity && !valid_proximity(group, *proximity)))
+        return RetCode::CONTROLLER_ERROR;
+    const ToolArrivalWindow window{position_tolerance_m, orientation_tolerance_rad};
+    return impl_->move_tool(MotionControl::kTaskLine, group, target_tool_pose, speed_ratio,
+                            acc_time, &window, proximity);
 }
 
 RetCode ControlApi::move_pose(Group group,

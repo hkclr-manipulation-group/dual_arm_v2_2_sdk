@@ -643,6 +643,8 @@ C 结构体：`dual_arm_gripper_state_t { position, force, speed }` + `dual_arm_
 
 Python 模块 `dual_arm_v2_2_sdk` 用 pybind11 绑定本页的 C++ `ControlApi`。方法名和参数与 C++ 相同，调用前不需要再包一层。
 
+创建实例时可同时传入三个关键字参数覆盖该实例的电机模式。例如 `sdk.ControlApi(config, actuator_mode="Velocity", movej_actuator_mode="Velocity", movel_actuator_mode="Position")` 让 MovePose 和非跟随 MoveJ 使用速度环，MoveL 使用位置环。仅传配置目录时沿用 YAML 设置。
+
 ```python
 import dual_arm_v2_2_sdk as sdk
 
@@ -661,6 +663,12 @@ api.move_joint(sdk.Group.LEFT_ARM, joints, False, 0, 0, 30)  # speed_ratio = 30
 | `Group` / `RetCode` / `State` | `sdk.Group` / `sdk.RetCode` / `sdk.State` |
 
 阻塞调用（`move_joint(follow=False)`、`move_line`、夹爪阻塞、示教）会放开 GIL。`set_joint_max_acc` 没有导出：它只写 SDK 本地缓存，加速度请改 `config.yaml`。
+
+`move_line_with_proximity(group, proximity, speed_ratio=50, acc_time=0.0)` 使用 `sdk.TcpProximity()`。设置 `pose`、`distance_m`、`angle_rad` 和 `on_near` 后，满足接近条件时回调会收到实测的 7 个关节角。回调应尽快返回，避免在回调中调用 SDK 命令。
+
+`move_line_with_tolerance(group, target_tool_pose, position_tolerance_m, orientation_tolerance_rad, speed_ratio=50, acc_time=0.0, proximity=None)` 为单臂 MoveL 设置本次到位容差。连续 3 帧新反馈同时满足位置和姿态容差后返回成功。可选的 `proximity` 独立控制接近通知。
+
+`move_joint_with_tolerance(group, joints, trajectory_mode, radio, speed_ratio, tolerance_rad, proximity=None)` 接受以弧度为单位的关节到位容差，以及可选的 TCP 接近回调配置。
 
 构建与安装见 [`python/README.md`](../python/README.md)。示例：
 

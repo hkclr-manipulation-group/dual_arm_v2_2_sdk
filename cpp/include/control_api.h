@@ -64,6 +64,9 @@ public:
     static constexpr float kAngularReachTolRad = 2.0F * 0.01745329252F;
 
     explicit ControlApi(const std::string& config_prefix_path);
+    // Override the three panel.general actuator modes for this instance only.
+    ControlApi(const std::string& config_prefix_path, const std::string& actuator_mode,
+               const std::string& movej_actuator_mode, const std::string& movel_actuator_mode);
     ~ControlApi();
 
     ControlApi(const ControlApi&) = delete;
@@ -101,6 +104,11 @@ public:
                                             float tolerance_rad, const JointProximity& near);
     RetCode move_line_with_proximity(Group group, const TcpProximity& proximity,
                                      uint16_t speed_ratio = 50, float acc_time = 0.0F);
+    // Single-arm MoveL. Arrival requires both tolerances for three fresh samples.
+    RetCode move_line_with_tolerance(Group group, const std::vector<float>& target_tool_pose,
+                                     float position_tolerance_m, float orientation_tolerance_rad,
+                                     uint16_t speed_ratio = 50, float acc_time = 0.0F,
+                                     const TcpProximity* proximity = nullptr);
 
     // Cartesian line move (MoveL), matching dual_arm_sdk moveToolLine / kTaskLine.
     // target_tool_pose layout per arm: x, y, z (m), qw, qx, qy, qz — same frame as
