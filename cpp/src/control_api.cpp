@@ -26,6 +26,7 @@ namespace dual_arm_v2_2_sdk {
 namespace {
 
 constexpr int kAckTimeoutMs = 200;
+constexpr int kReliableAckAttempts = 3;
 constexpr int kTaskAckTimeoutMs = 10000;
 constexpr int kTaskResendTimeoutMs = 1000;
 constexpr float kDegToRad = static_cast<float>(M_PI) / 180.0F;
@@ -467,17 +468,19 @@ struct ControlApi::Impl {
             command.sequence_id = received_sequence + 1;
     }
 
-    bool send_once(PanelCommand& packet) {
+    void prepare_packet(PanelCommand& packet) {
+        {
+            // The planner applies this field on every new command.
+            std::lock_guard<std::mutex> lock(state_mutex);
+            for (int arm = 0; arm < std::min(packet.ArmSize, state.ArmSize); ++arm)
+                std::copy_n(state.tool_offset[arm], 3, packet.tool_offset[arm]);
+        }
+        packet.send_timestamp = get_time_now();
+    }
+
+    bool transmit_packet(PanelCommand& packet) {
         try {
-            {
-                // The planner applies this field on every new command.
-                std::lock_guard<std::mutex> lock(state_mutex);
-                for (int arm = 0; arm < std::min(packet.ArmSize, state.ArmSize); ++arm)
-                    std::copy_n(state.tool_offset[arm], 3, packet.tool_offset[arm]);
-            }
-            packet.send_timestamp = get_time_now();
             udp->send_text(&packet);
-            ++command.sequence_id;
             return true;
         } catch (const std::exception& error) {
             const auto failures = udp->statistics().send_errors;
@@ -487,6 +490,13 @@ struct ControlApi::Impl {
         } catch (...) {
             return false;
         }
+    }
+
+    bool send_once(PanelCommand& packet) {
+        prepare_packet(packet);
+        if (!transmit_packet(packet)) return false;
+        ++command.sequence_id;
+        return true;
     }
 
     bool send_once() { return send_once(command); }
@@ -706,7 +716,7 @@ struct ControlApi::Impl {
         return timeout("arrival timeout", state_snapshot());
     }
 
-    RetCode send_with_ack(int timeout_ms = kAckTimeoutMs, const char* phase = nullptr) {
+    RetCode send_with_ack(int timeout_ms) {
         // rt_control can outlive this SDK object/process. Continue after the
         // sequence number it already accepted, rather than restarting at 1
         // and having every packet rejected as stale.
@@ -714,10 +724,60 @@ struct ControlApi::Impl {
         const uint32_t sequence = command.sequence_id;
         const uint64_t generation_before_send = state_generation.load();
         if (!send_once()) return RetCode::SEND_FAILED;
-        if (wait_for_ack(sequence, generation_before_send, timeout_ms)) return RetCode::SUCCESS;
-        if (phase) std::cerr << "[ControlApi] " << phase << " ACK timeout after "
-                             << timeout_ms << " ms, sequence=" << sequence << '\n';
-        return RetCode::TIMEOUT;
+        return wait_for_ack(sequence, generation_before_send, timeout_ms)
+            ? RetCode::SUCCESS : RetCode::TIMEOUT;
+    }
+
+    RetCode send_with_ack_retry(const char* label, PlannerState& acknowledged) {
+        synchronize_sequence_with_planner();
+        PanelCommand packet = command;
+        prepare_packet(packet);
+        const auto generation_before_send = state_generation.load();
+        const auto interval = std::chrono::milliseconds(kAckTimeoutMs);
+        const auto start = FeedbackClock::now();
+        bool sent = false;
+        for (int attempt = 1; attempt <= kReliableAckAttempts; ++attempt) {
+            // Keep the sequence, timestamp and targets fixed across retransmissions.
+            if (transmit_packet(packet) && !sent) {
+                command.send_timestamp = packet.send_timestamp;
+                ++command.sequence_id;
+                sent = true;
+            }
+
+            std::unique_lock<std::mutex> lock(state_mutex);
+            const bool resolved = feedback_changed.wait_until(lock, start + interval * attempt, [&] {
+                return state_generation.load() > generation_before_send &&
+                    (state.received_sequence_id > packet.sequence_id ||
+                     (state.received_sequence_id == packet.sequence_id &&
+                      state.received_panel_command_timestamp == packet.send_timestamp));
+            });
+            if (resolved) {
+                if (state.received_sequence_id == packet.sequence_id) {
+                    acknowledged = state;
+                    lock.unlock();
+                    if (attempt > 1)
+                        std::cerr << label << " ACK received on attempt " << attempt
+                                  << ", sequence=" << packet.sequence_id << '\n';
+                    return RetCode::SUCCESS;
+                }
+                const auto feedback_sequence = state.received_sequence_id;
+                lock.unlock();
+                std::cerr << label << " command superseded, sequence="
+                          << packet.sequence_id << ", feedback_seq=" << feedback_sequence << '\n';
+                return RetCode::TIMEOUT;
+            }
+        }
+
+        const auto feedback = state_snapshot();
+        std::cerr << label
+                  << (sent ? " ACK timeout" : " send failed")
+                  << " after " << kReliableAckAttempts << " attempts, sequence=" << packet.sequence_id
+                  << ", feedback_seq=" << feedback.received_sequence_id
+                  << ", expected_timestamp=" << packet.send_timestamp
+                  << ", echoed_timestamp=" << feedback.received_panel_command_timestamp
+                  << ", feedback_age_ms=" << std::chrono::duration_cast<std::chrono::milliseconds>(
+                         FeedbackClock::now() - feedback.received_at).count() << '\n';
+        return sent ? RetCode::TIMEOUT : RetCode::SEND_FAILED;
     }
 
     void sync_task_cmd_from_deg() {
@@ -847,9 +907,7 @@ struct ControlApi::Impl {
         return need_send ? RetCode::TIMEOUT : plan_code;
     }
 
-    void hold_all_groups_at_current_position() {
-        if (!received_state.load()) return;
-        const PlannerState snapshot = state_snapshot();
+    void hold_all_groups_at_position(const PlannerState& snapshot) {
         for (int arm = 0; arm < command.ArmSize; ++arm)
             for (int joint = 0; joint < joint_sizes[arm]; ++joint)
                 command.JointCmd[arm][joint] = snapshot.JointPos[arm][joint];
@@ -860,6 +918,10 @@ struct ControlApi::Impl {
                  joint < command.GripperJointSize[gripper]; ++joint)
                 command.GripperJointCmd[gripper][joint] =
                     snapshot.GripperJointPos[gripper][joint];
+    }
+
+    void hold_all_groups_at_current_position() {
+        if (received_state.load()) hold_all_groups_at_position(state_snapshot());
     }
 
     RetCode apply_settings() {
@@ -881,16 +943,17 @@ struct ControlApi::Impl {
             sync_task_cmd_from_deg();
         }
         command.need_setting_update = true;
-        RetCode result = send_with_ack(kAckTimeoutMs, "settings update");
+        PlannerState acknowledged{};
+        RetCode result = send_with_ack_retry("[ControlApi] settings update", acknowledged);
         if (result != RetCode::SUCCESS) return result;
 
         // The settings packet makes rt_control refresh feedback without
         // applying a motion command. Use that feedback as the first enabled
         // position target, so enabling can never fall through to zero-filled
         // JointCmd values.
-        hold_all_groups_at_current_position();
+        hold_all_groups_at_position(acknowledged);
         command.need_setting_update = false;
-        result = send_with_ack(kAckTimeoutMs, "hold measured positions");
+        result = send_with_ack_retry("[ControlApi] hold measured positions", acknowledged);
         if (result == RetCode::SUCCESS) sync_joint_target_cache_from_command();
         return result;
     }
@@ -929,18 +992,13 @@ struct ControlApi::Impl {
         clear_arm_target_dirty();
     }
 
-    RetCode wait_for_joint_command_ack(uint32_t sequence, uint64_t generation_before_send) {
+    RetCode send_joint_with_ack_retry() {
         PlannerState acknowledged{};
-        const bool received = wait_for_ack(sequence, generation_before_send,
-                                           kAckTimeoutMs, &acknowledged);
-        if (!received) {
-            std::cerr << "[MoveJ] ACK missing or superseded, expected_seq=" << sequence
-                      << " feedback_seq=" << state_snapshot().received_sequence_id
-                      << " timeout_ms=" << kAckTimeoutMs << '\n';
-        }
-        const RetCode result = !received ? RetCode::TIMEOUT :
-            acknowledged.plan_result == PlanResult::kTargetOutOfRange ?
-                RetCode::TARGET_OUT_OF_RANGE : RetCode::SUCCESS;
+        RetCode result = send_with_ack_retry("[MoveJ]", acknowledged);
+        if (result == RetCode::SEND_FAILED) return result;
+        command.reset_interpolation = false;
+        if (result == RetCode::SUCCESS && acknowledged.plan_result == PlanResult::kTargetOutOfRange)
+            result = RetCode::TARGET_OUT_OF_RANGE;
         if (result != RetCode::SUCCESS) {
             hold_unselected_groups({});
             sync_joint_target_cache_from_command();
@@ -1057,13 +1115,12 @@ struct ControlApi::Impl {
             for (int joint = 0; joint < joint_sizes[arm]; ++joint)
                 command.JointCmd[arm][joint] = joint_target_cache[arm][joint];
 
-        synchronize_sequence_with_planner();
-        const uint32_t sequence = command.sequence_id;
-        const uint64_t generation_before_send = state_generation.load();
-        if (!send_once()) return RetCode::SEND_FAILED;
-        command.reset_interpolation = false;
-        if (!follow) {
-            const RetCode result = wait_for_joint_command_ack(sequence, generation_before_send);
+        if (follow) {
+            synchronize_sequence_with_planner();
+            if (!send_once()) return RetCode::SEND_FAILED;
+            command.reset_interpolation = false;
+        } else {
+            const RetCode result = send_joint_with_ack_retry();
             if (result != RetCode::SUCCESS) return result;
         }
         previous_follow = follow;
@@ -1539,13 +1596,12 @@ RetCode ControlApi::move_joint_impl(Group group, const std::vector<float>& joint
         for (int joint = 0; joint < impl_->joint_sizes[arm]; ++joint)
             impl_->command.JointCmd[arm][joint] = joints[source++];
 
-    impl_->synchronize_sequence_with_planner();
-    const uint32_t sequence = impl_->command.sequence_id;
-    const uint64_t generation_before_send = impl_->state_generation.load();
-    if (!impl_->send_once()) return RetCode::SEND_FAILED;
-    impl_->command.reset_interpolation = false;
-    if (!follow) {
-        const RetCode plan = impl_->wait_for_joint_command_ack(sequence, generation_before_send);
+    if (follow) {
+        impl_->synchronize_sequence_with_planner();
+        if (!impl_->send_once()) return RetCode::SEND_FAILED;
+        impl_->command.reset_interpolation = false;
+    } else {
+        const RetCode plan = impl_->send_joint_with_ack_retry();
         if (plan != RetCode::SUCCESS) return plan;
     }
     impl_->previous_follow = follow;
