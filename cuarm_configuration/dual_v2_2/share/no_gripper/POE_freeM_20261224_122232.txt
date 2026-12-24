@@ -1,0 +1,69 @@
+calibration_7twist POE (DualArm V2.2, 7 revolute twists)
+# arm_side = left
+# samples = 341
+# scipy_success = True
+# scipy_message = Both `ftol` and `xtol` termination conditions are satisfied.
+# translation_rms_mm = 1.072654
+# axis_arc_verdict = HIGH
+# urdf_enabled = false
+# urdf_path = null
+# urdf_sha256 = null
+# root_link = null
+# end_link_resolved = null
+# end_frame = "legacy_end"
+# M_reference = "legacy_base->legacy_end at q=0"
+# X_reference = "legacy_end->marker"
+# joint_axis_sign = null
+# end_link_requested = null
+# revolute_joint_names = []
+# last_revolute_joint = null
+# m_anchor_enabled = false
+# m_anchor_reason = "urdf_not_selected"
+# m_line_tolerance_mm = 1.0
+# m_initial_axis_distance_mm = 1.71514302515204e-20
+# m_final_axis_distance_mm = 2.0397269485477096
+# m_initial_axial_position_mm = 920.0162899999565
+# m_final_axial_delta_mm = 11.35128966148169
+# m_axial_prior_sigma_mm = 5.0
+# m_orientation_mode = "free"
+# m_axial_reference = "axis_point_closest_to_base_origin"
+# geom_pos_sigma_mm = 100.0
+# geom_prior_balance = 0.02
+# joint_zero_sigma_deg = 5.0
+# zero_prior_balance = 0.002
+# rotation_scale_m = 0.1
+# identify_joint_zero = false
+# joint_tool_X = false
+# joint_zero_offset_rad = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+# joint_zero_offset_deg = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+# joint_extra_samples = 0
+# M = base->end_frame at q=0; X = end_frame->marker. URDF geometry is a coordinate convention/ prior, not independent metrology.
+# Twist rows [wx, wy, wz, vx, vy, vz]; translations meters.
+
+twists = np.array([
+    [0.012148143698, 0.015818896796, 0.999801072768, -0.010985664839, 0.011962335412, -0.000055786612],
+    [-0.009845212046, 0.999887543519, -0.011312476117, -0.110883094193, -0.001284401492, -0.017024520205],
+    [0.006222412432, 0.015349852466, 0.999862822398, -0.010339228892, 0.012589535448, -0.000128930252],
+    [0.007207183758, 0.999851397338, -0.015660132266, -0.463249712759, 0.003796685681, 0.029207650969],
+    [0.017843031662, 0.015242917464, 0.999724601922, -0.010608617160, -0.020933226745, 0.000508513383],
+    [0.006948416284, 0.999855684517, -0.015502569158, -0.816394495765, 0.006210130154, 0.034612658170],
+    [-0.004451568057, 0.011067906888, 0.999928839958, -0.006668783584, -0.038495783810, 0.000396409415],
+])
+M = np.array([
+    [0.999729404119, 0.022431246258, -0.006160984669, 0.036161559195],
+    [-0.022288681338, 0.999502657056, 0.022308142502, 0.002701842552],
+    [0.006658319984, -0.022164785786, 0.999732158654, 0.931564941762],
+    [0.000000000000, 0.000000000000, 0.000000000000, 1.000000000000],
+])
+T_end_marker_m = np.array([
+    [0.064950904409, -0.183006749736, -0.980963765675, 0.032222962823],
+    [-0.059865783994, 0.980554264645, -0.186894146493, 0.006093363522],
+    [0.996091094189, 0.070865108745, 0.052732043762, 0.155176415681],
+    [0.000000000000, 0.000000000000, 0.000000000000, 1.000000000000],
+])
+T_base_tracker_mm = np.array([
+    [-0.000655427496, -0.997908985723, -0.064631467780, -174.040702612914],
+    [-0.199773975633, -0.063197976521, 0.977801807333, 2187.845320394019],
+    [-0.979841787777, 0.013552563459, -0.199314823707, 307.380113089578],
+    [0.000000000000, 0.000000000000, 0.000000000000, 1.000000000000],
+])
